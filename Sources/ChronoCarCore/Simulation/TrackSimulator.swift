@@ -290,7 +290,7 @@ public final class TrackSimulator: @unchecked Sendable {
         let bodyRect = CGRect(x: -lengthPx / 2, y: -widthPx / 2, width: lengthPx, height: widthPx)
         ctx.setFillColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1.0)
         let radius = min(widthPx / 2, lengthPx / 4)
-        ctx.addRoundedRect(in: bodyRect, cornerWidth: radius, cornerHeight: radius)
+        ctx.addPath(CGPath(roundedRect: bodyRect, cornerWidth: radius, cornerHeight: radius, transform: nil))
         ctx.fillPath()
 
         // Roof Micro QR sticker (white quiet-zone square included by the renderer).
