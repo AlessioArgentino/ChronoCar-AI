@@ -102,8 +102,8 @@ and the current development state in [`docs/HANDOFF.md`](docs/HANDOFF.md).
 
 ## License
 
-Copyright **2026 Alessio Argentino**. All rights reserved under the
-[Apache License 2.0](LICENSE) — see [NOTICE](NOTICE).
+Copyright **2026 Alessio Argentino**. This software is licensed under the
+[Apache License 2.0](LICENSE) — see [NOTICE](NOTICE) for the attribution notice.
 
 You may use, copy, modify and redistribute this software in compliance with the
 License, provided that you retain the copyright notice and the license terms.
