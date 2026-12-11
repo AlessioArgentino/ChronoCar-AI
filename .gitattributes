@@ -1,0 +1,20 @@
+# Normalize line endings: LF in the repository, whatever the checkout platform.
+* text=auto
+
+# Explicit text types
+*.swift text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.plist text eol=lf
+
+# Shell scripts must keep the executable bit and LF endings
+*.sh text eol=lf
+
+# Binary assets — never touched by line-ending normalization
+*.png binary
+*.icns binary
+*.pdf binary
+*.dmg binary
+*.jpg binary
+*.jpeg binary
+*.zip binary
