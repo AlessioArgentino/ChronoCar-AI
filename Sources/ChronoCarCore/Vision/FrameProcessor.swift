@@ -1,0 +1,75 @@
+import Foundation
+import CoreGraphics
+
+public struct ProcessedFrameOutput: Sendable {
+    public let analysis: FrameAnalysisResult
+    public let crossings: [CrossingEvent]
+}
+
+public struct FrameProcessor: Sendable {
+    public private(set) var tracker = LineCrossingTracker()
+
+    public init() {}
+
+    public mutating func resetTracker() {
+        tracker.reset()
+    }
+
+    public mutating func process(
+        cgImage: CGImage,
+        timestamp: Double,
+        cars: [CarProfile],
+        calibration: CalibrationConfig,
+        technology: RecognitionTechnology,
+        includeDebugMask: Bool = false
+    ) -> ProcessedFrameOutput {
+        process(
+            frame: PixelFrame(cgImage: cgImage),
+            timestamp: timestamp,
+            cars: cars,
+            calibration: calibration,
+            technology: technology,
+            includeDebugMask: includeDebugMask
+        )
+    }
+
+    public mutating func process(
+        frame: PixelFrame,
+        timestamp: Double,
+        cars: [CarProfile],
+        calibration: CalibrationConfig,
+        technology: RecognitionTechnology,
+        includeDebugMask: Bool = false
+    ) -> ProcessedFrameOutput {
+        let start = CFAbsoluteTimeGetCurrent()
+        let analysis: FrameAnalysisResult
+
+        switch technology {
+        case .color:
+            analysis = ColorDetector.detect(
+                in: frame,
+                timestamp: timestamp,
+                cars: cars,
+                calibration: calibration,
+                includeDebugMask: includeDebugMask
+            )
+        case .microQR:
+            let detections = QRDetector.detect(in: frame, cars: cars, calibration: calibration)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            analysis = FrameAnalysisResult(
+                timestamp: timestamp,
+                technology: .microQR,
+                detections: detections,
+                processingDurationMs: elapsedMs,
+                debugMaskImage: nil
+            )
+        }
+
+        let crossings = tracker.process(
+            detections: analysis.detections,
+            timestamp: timestamp,
+            calibration: calibration
+        )
+        return ProcessedFrameOutput(analysis: analysis, crossings: crossings)
+    }
+}
