@@ -25,6 +25,8 @@ enum FeedSource: String, CaseIterable, Identifiable {
 }
 
 /// Coordinates frame processing (camera or simulator), the race engine, persistence and audio cues.
+/// All frame pipeline work (processor, background reference, tracker, captures) is serialized
+/// on `processQueue`; UI state is published back on the main thread.
 final class RaceViewModel: ObservableObject {
     @Published var roster: [CarProfile]
     @Published var calibration: CalibrationConfig
@@ -38,12 +40,20 @@ final class RaceViewModel: ObservableObject {
     @Published var lastFrameImage: NSImage?
     @Published var debugMaskImage: NSImage?
     @Published var latestDetections: [CarDetection] = []
+    @Published var latestDetectionCrops: [UUID: NSImage] = [:]
     @Published var processingLatencyMs: Double = 0
     @Published var hasBackgroundReference = false
+    @Published var isCapturingBackground = false
+    @Published var backgroundThumbnail: NSImage?
+    @Published var backgroundSuppressedPercent: Double?
+    @Published var showBackgroundDifference = false
     @Published var countdownLights = 0
     @Published var statusMessage = "Pronto."
     @Published var showDebugMask = false
     @Published var eyedropperArmed = false
+    @Published var negativeSampleArmed = false
+    @Published var calibrationHighlightCarNumber: Int?
+    @Published var showCalibrationPreview = false
 
     private let engine: RaceEngine
     private var processor = FrameProcessor()
@@ -51,10 +61,13 @@ final class RaceViewModel: ObservableObject {
     private let sound = SoundManager()
     private let camera = CameraManager()
     private var simulator: TrackSimulator?
+    private let simulatorLock = NSLock()
     private var simTimer: DispatchSourceTimer?
     private var simTime = 0.0
+    private let simTimeLock = NSLock()
     private var clockOrigin = CACurrentMediaTime()
     private var lastCGImage: CGImage?
+    private var latestSampleCGImage: CGImage?
     private var lastLapTotal = 0
     private var lastCountdownLights = 0
     private var lastStatus: RaceSessionStatus = .idle
@@ -65,6 +78,14 @@ final class RaceViewModel: ObservableObject {
     private var lastPreviewDispatchTime: CFTimeInterval = 0
     private static let preferredCameraKey = "chronocar.preferredCameraID"
 
+    // Background capture state (touched only on processQueue).
+    private var backgroundCaptureActive = false
+    private var backgroundCaptureFrames: [PixelFrame] = []
+    private var backgroundCaptureLastTimestamp = -999.0
+    private var backgroundCaptureSourceID: String?
+    private let backgroundCaptureInterval = 0.06
+    private let backgroundCaptureFrameCount = 5
+
     init() {
         let loadedRoster = store.loadRoster()
         let loadedCalibration = store.loadCalibration()
@@ -74,6 +95,8 @@ final class RaceViewModel: ObservableObject {
         let savedCamID = UserDefaults.standard.string(forKey: Self.preferredCameraKey)
         let cameraReady = !descriptors.isEmpty
         let source: FeedSource = cameraReady ? .camera : .simulator
+        let selectedID = savedCamID.flatMap { id in descriptors.contains(where: { $0.id == id }) ? id : nil } ?? (descriptors.first?.id ?? "")
+        let expectedSourceID = source == .simulator ? "simulator" : selectedID
 
         roster = loadedRoster
         calibration = loadedCalibration
@@ -81,9 +104,18 @@ final class RaceViewModel: ObservableObject {
         engine = loadedEngine
         snapshot = loadedEngine.snapshot
         availableCameras = descriptors
-        selectedCameraID = savedCamID.flatMap { id in descriptors.contains(where: { $0.id == id }) ? id : nil } ?? (descriptors.first?.id ?? "")
+        selectedCameraID = selectedID
         cameraAvailable = cameraReady
         feedSource = source
+
+        // Restore persisted track background when it belongs to the active source.
+        if let storedBg = store.loadBackground(),
+           storedBg.cameraID == nil || storedBg.cameraID == expectedSourceID,
+           let bgFrame = storedBg.pixelFrame {
+            processor.setBackgroundFrame(bgFrame)
+            hasBackgroundReference = true
+            backgroundThumbnail = Self.makeImage(from: bgFrame)
+        }
 
         rebuildSimulator()
         sound.enabled = loadedConfig.audioCuesEnabled
@@ -106,7 +138,13 @@ final class RaceViewModel: ObservableObject {
             self.frameLock.unlock()
 
             let timestamp = CACurrentMediaTime() - self.clockOrigin
-            self.processFrame(PixelFrame(pixelBuffer: buffer), timestamp: timestamp)
+            let frame = PixelFrame(pixelBuffer: buffer)
+            self.processQueue.async {
+                self.processFrame(frame, timestamp: timestamp)
+                self.frameLock.lock()
+                self.isProcessingFrame = false
+                self.frameLock.unlock()
+            }
         }
         if feedSource == .camera {
             startCameraFeed()
@@ -198,14 +236,22 @@ final class RaceViewModel: ObservableObject {
 
     private func startSimulatorFeed() {
         stopSimulatorFeed()
+        simTimeLock.lock()
         simTime = 0.0
+        simTimeLock.unlock()
         clockOrigin = CACurrentMediaTime()
         let timer = DispatchSource.makeTimerSource(queue: processQueue)
         timer.schedule(deadline: .now(), repeating: 1.0 / 60.0)
         timer.setEventHandler { [weak self] in
-            guard let self, let simulator = self.simulator else { return }
+            guard let self else { return }
+            self.simulatorLock.lock()
+            let simulator = self.simulator
+            self.simulatorLock.unlock()
+            guard let simulator else { return }
+            self.simTimeLock.lock()
             let t = self.simTime
             self.simTime += 1.0 / 60.0
+            self.simTimeLock.unlock()
             guard let cgImage = try? simulator.renderFrame(at: t) else { return }
             self.processFrame(PixelFrame(cgImage: cgImage), timestamp: t)
         }
@@ -218,19 +264,31 @@ final class RaceViewModel: ObservableObject {
         simTimer = nil
     }
 
-    // MARK: - Frame processing
+    // MARK: - Frame processing (always on processQueue)
 
     private func processFrame(_ frame: PixelFrame, timestamp: Double) {
-        defer {
-            frameLock.lock()
-            isProcessingFrame = false
-            frameLock.unlock()
+        // Collect a 5-frame burst spaced over time for the background reference median.
+        if backgroundCaptureActive {
+            if backgroundCaptureFrames.isEmpty || (timestamp - backgroundCaptureLastTimestamp) >= backgroundCaptureInterval {
+                backgroundCaptureFrames.append(frame)
+                backgroundCaptureLastTimestamp = timestamp
+                if backgroundCaptureFrames.count >= backgroundCaptureFrameCount {
+                    finishBackgroundCapture()
+                } else {
+                    let count = backgroundCaptureFrames.count
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isCapturingBackground else { return }
+                        self.statusMessage = "Cattura sfondo in corso… \(count)/\(self.backgroundCaptureFrameCount)"
+                    }
+                }
+            }
         }
 
         let currentRoster = roster
         let currentCal = calibration
         let currentTech = config.recognitionTechnology
-        let wantMask = showDebugMask
+        let highlight = showCalibrationPreview ? calibrationHighlightCarNumber : nil
+        let wantMask = showDebugMask || showBackgroundDifference || highlight != nil
 
         let output = processor.process(
             frame: frame,
@@ -238,7 +296,8 @@ final class RaceViewModel: ObservableObject {
             cars: currentRoster,
             calibration: currentCal,
             technology: currentTech,
-            includeDebugMask: wantMask
+            includeDebugMask: wantMask,
+            highlightCarNumber: highlight
         )
         for crossing in output.crossings {
             engine.recordCrossing(carId: crossing.carId, at: crossing.timestamp)
@@ -248,11 +307,13 @@ final class RaceViewModel: ObservableObject {
         let snapshot = engine.snapshot
         let detections = output.analysis.detections
         let latencyMs = output.analysis.processingDurationMs
+        let suppressedPercent = output.analysis.backgroundSuppressedRatio.map { $0 * 100.0 }
 
         let now = CACurrentMediaTime()
         let shouldUpdatePreview = (now - lastPreviewDispatchTime) >= (1.0 / 30.0)
         var cgImage: CGImage? = nil
         var maskImage: CGImage? = nil
+        var crops: [UUID: NSImage] = [:]
 
         if shouldUpdatePreview {
             lastPreviewDispatchTime = now
@@ -268,12 +329,30 @@ final class RaceViewModel: ObservableObject {
                 }
             }
             maskImage = output.analysis.debugMaskImage
+            if let cgImage {
+                latestSampleCGImage = cgImage
+                let w = CGFloat(cgImage.width)
+                let h = CGFloat(cgImage.height)
+                for det in detections {
+                    let box = det.boundingBox.insetBy(dx: -0.012, dy: -0.012)
+                    let px = CGRect(
+                        x: max(0, box.minX * w),
+                        y: max(0, box.minY * h),
+                        width: max(1, min(w, box.maxX * w) - max(0, box.minX * w)),
+                        height: max(1, min(h, box.maxY * h) - max(0, box.minY * h))
+                    ).integral
+                    if let cropped = cgImage.cropping(to: px) {
+                        crops[det.id] = NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+                    }
+                }
+            }
         }
 
         DispatchQueue.main.async {
             self.snapshot = snapshot
             self.latestDetections = detections
             self.processingLatencyMs = latencyMs
+            self.backgroundSuppressedPercent = suppressedPercent
             if let cgImage {
                 self.lastCGImage = cgImage
                 self.lastFrameImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -282,9 +361,44 @@ final class RaceViewModel: ObservableObject {
                 self.debugMaskImage = maskImage.map {
                     NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
                 }
+                self.latestDetectionCrops = crops
             }
             self.playCues()
         }
+    }
+
+    private func finishBackgroundCapture() {
+        let frames = backgroundCaptureFrames
+        backgroundCaptureFrames.removeAll()
+        backgroundCaptureActive = false
+        let sourceID = backgroundCaptureSourceID
+        guard let median = PixelFrame.medianFrame(from: frames) else {
+            DispatchQueue.main.async { [weak self] in
+                self?.isCapturingBackground = false
+                self?.statusMessage = "Cattura sfondo non riuscita: nessun fotogramma disponibile."
+            }
+            return
+        }
+        processor.setBackgroundFrame(median)
+        if let stored = StoredBackgroundReference(frame: median, maxDimension: 320, cameraID: sourceID) {
+            try? store.saveBackground(stored)
+        }
+        let thumbnail = Self.makeImage(from: median)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isCapturingBackground = false
+            self.hasBackgroundReference = true
+            self.backgroundThumbnail = thumbnail
+            self.backgroundSuppressedPercent = nil
+            self.calibration.useBackgroundSubtraction = true
+            self.saveCalibration()
+            self.statusMessage = "Sfondo pista catturato! Il tracciato viene escluso dal rilevamento."
+        }
+    }
+
+    private static func makeImage(from frame: PixelFrame) -> NSImage? {
+        guard let cg = frame.makeCGImage() else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     private func playCues() {
@@ -317,7 +431,12 @@ final class RaceViewModel: ObservableObject {
     // MARK: - Session control
 
     func currentTimestamp() -> Double {
-        feedSource == .simulator ? simTime : CACurrentMediaTime() - clockOrigin
+        if feedSource == .simulator {
+            simTimeLock.lock()
+            defer { simTimeLock.unlock() }
+            return simTime
+        }
+        return CACurrentMediaTime() - clockOrigin
     }
 
     func startRace() {
@@ -368,25 +487,40 @@ final class RaceViewModel: ObservableObject {
     // MARK: - Background & Car Calibration
 
     func captureBackground() {
-        guard let cg = lastCGImage else {
-            statusMessage = "Nessun frame disponibile per catturare lo sfondo."
+        guard !isCapturingBackground else { return }
+        guard hasBackgroundReference || feedSource == .camera || !cameraFailed else {
+            statusMessage = "Nessun video attivo per catturare lo sfondo."
             return
         }
-        let bgFrame = PixelFrame(cgImage: cg)
+        isCapturingBackground = true
+        statusMessage = "Cattura sfondo in corso… \(0)/\(backgroundCaptureFrameCount)"
+        let sourceID = feedSource == .simulator ? "simulator" : selectedCameraID
         processQueue.async { [weak self] in
-            self?.processor.setBackgroundFrame(bgFrame)
+            guard let self else { return }
+            self.backgroundCaptureFrames.removeAll()
+            self.backgroundCaptureActive = true
+            self.backgroundCaptureLastTimestamp = -999.0
+            self.backgroundCaptureSourceID = sourceID
         }
-        hasBackgroundReference = true
-        calibration.useBackgroundSubtraction = true
-        saveCalibration()
-        statusMessage = "Sfondo pista catturato! Ora i colori e le auto bicolore sono isolati dal tracciato."
     }
 
     func clearBackground() {
         processQueue.async { [weak self] in
-            self?.processor.setBackgroundFrame(nil)
+            guard let self else { return }
+            self.backgroundCaptureActive = false
+            self.backgroundCaptureFrames.removeAll()
+            self.processor.setBackgroundFrame(nil)
+            self.store.clearBackground()
+            DispatchQueue.main.async {
+                self.hasBackgroundReference = false
+                self.isCapturingBackground = false
+                self.backgroundThumbnail = nil
+                self.backgroundSuppressedPercent = nil
+                self.calibration.useBackgroundSubtraction = false
+                self.saveCalibration()
+                self.statusMessage = "Sfondo rimosso: il tracciato non viene più escluso."
+            }
         }
-        hasBackgroundReference = false
     }
 
     func resetCalibrationDefaults() {
@@ -396,7 +530,10 @@ final class RaceViewModel: ObservableObject {
     }
 
     func rebuildSimulator() {
-        simulator = TrackSimulator(cars: roster)
+        let built = TrackSimulator(cars: roster)
+        simulatorLock.lock()
+        simulator = built
+        simulatorLock.unlock()
         engine.updateCars(roster)
     }
 
@@ -428,6 +565,12 @@ final class RaceViewModel: ObservableObject {
         try? store.saveCalibration(calibration)
     }
 
+    /// Drives the live "matched pixels" highlight in the calibration preview.
+    func setCalibrationHighlight(carNumber: Int?) {
+        calibrationHighlightCarNumber = carNumber
+        showCalibrationPreview = carNumber != nil
+    }
+
     func saveRaceConfig() {
         try? store.saveRaceConfig(config)
     }
@@ -443,39 +586,126 @@ final class RaceViewModel: ObservableObject {
         sampleCarRegion(normalizedRect: patch, carIndex: carIndex)
     }
 
-    /// Samples primary color, optional secondary color (for two-tone cars), and ML FeaturePrint from `normalizedRect`.
+    /// Samples a dragged calibration rectangle (or click patch) on the processing queue and
+    /// merges colour statistics + visual snapshots into the car profile.
     func sampleCarRegion(normalizedRect: CGRect, carIndex: Int, appendMLOnly: Bool = false) {
-        guard let cgImage = lastCGImage, roster.indices.contains(carIndex) else { return }
-        guard let sample = ColorDetector.sampleCarRegion(
-            from: PixelFrame(cgImage: cgImage),
-            normalizedRect: normalizedRect
-        ) else {
-            statusMessage = "Nessun campione valido in questa area."
-            return
-        }
-
-        if !appendMLOnly {
-            roster[carIndex].calibratedColor = sample.primaryColor
-            roster[carIndex].secondaryColor = sample.secondaryColor
-        }
-        if let fpData = sample.featurePrintData {
-            var samples = roster[carIndex].appearanceSamplesData
-            samples.append(fpData)
-            if samples.count > 5 {
-                samples.removeFirst(samples.count - 5)
+        guard roster.indices.contains(carIndex) else { return }
+        processQueue.async { [weak self] in
+            guard let self else { return }
+            guard let cgImage = self.latestSampleCGImage else {
+                DispatchQueue.main.async { self.statusMessage = "Nessun fotogramma disponibile: avvia prima il video." }
+                return
             }
-            roster[carIndex].appearanceSamplesData = samples
+            let frame = PixelFrame(cgImage: cgImage)
+            guard let result = ColorDetector.sampleCalibration(from: frame, normalizedRect: normalizedRect) else {
+                DispatchQueue.main.async { self.statusMessage = "Nessun campione valido in quest'area." }
+                return
+            }
+            let isWholeCarBox = normalizedRect.width >= 0.030 && normalizedRect.height >= 0.022
+            var fingerprintSamples: [Data] = []
+            if isWholeCarBox {
+                fingerprintSamples = VisualCarMatcher.extractFeaturePrintVariants(from: frame, normalizedRect: normalizedRect)
+            } else if let fp = result.sample.featurePrintData {
+                fingerprintSamples = [fp]
+            }
+            DispatchQueue.main.async {
+                self.applyCarSample(
+                    carIndex: carIndex,
+                    result: result,
+                    fingerprintSamples: fingerprintSamples,
+                    appendMLOnly: appendMLOnly
+                )
+            }
         }
+    }
 
+    private func applyCarSample(
+        carIndex: Int,
+        result: CarCalibrationSample,
+        fingerprintSamples: [Data],
+        appendMLOnly: Bool
+    ) {
+        guard roster.indices.contains(carIndex) else { return }
+        var merged = roster[carIndex].colorProfile ?? CarColorProfile()
+        if merged.isEmpty {
+            merged = result.profile
+        } else {
+            merged.merge(result.profile)
+        }
+        if !appendMLOnly {
+            roster[carIndex].colorProfile = merged
+            if let primary = merged.primaryColor {
+                roster[carIndex].calibratedColor = primary
+            } else {
+                roster[carIndex].calibratedColor = result.sample.primaryColor
+            }
+            if let secondary = merged.secondaryColor {
+                roster[carIndex].secondaryColor = secondary
+            } else if roster[carIndex].secondaryColor == nil {
+                roster[carIndex].secondaryColor = result.sample.secondaryColor
+            }
+        }
+        var visual = roster[carIndex].appearanceSamplesData
+        if !fingerprintSamples.isEmpty {
+            visual.append(contentsOf: fingerprintSamples)
+        } else if let fp = result.sample.featurePrintData {
+            visual.append(fp)
+        }
+        if visual.count > 5 {
+            visual.removeFirst(visual.count - 5)
+        }
+        roster[carIndex].appearanceSamplesData = visual
         saveRoster()
-        let twoTone = sample.secondaryColor != nil ? " + 2° colore" : ""
-        let mlTag = sample.featurePrintData != nil ? " + ML visivo" : ""
-        statusMessage = "Auto #\(roster[carIndex].carNumber) calibrata (colore\(twoTone)\(mlTag))."
+        let twoTone = roster[carIndex].secondaryColor != nil ? " + 2° colore" : ""
+        statusMessage = "Auto #\(roster[carIndex].carNumber) campionata\(twoTone): \(merged.primarySamples.count) campioni colore, \(visual.count) snapshot visivi."
+    }
+
+    /// Learns an object that must NOT be treated as a car (orange cone, sign, flag...).
+    func addNegativeSample(normalizedRect: CGRect) {
+        processQueue.async { [weak self] in
+            guard let self else { return }
+            guard let cgImage = self.latestSampleCGImage else {
+                DispatchQueue.main.async { self.statusMessage = "Nessun fotogramma disponibile per il campione negativo." }
+                return
+            }
+            let frame = PixelFrame(cgImage: cgImage)
+            guard let result = ColorDetector.sampleCalibration(from: frame, normalizedRect: normalizedRect) else {
+                DispatchQueue.main.async { self.statusMessage = "Nessun colore valido da escludere in quest'area." }
+                return
+            }
+            let color = result.sample.primaryColor
+            DispatchQueue.main.async {
+                self.negativeSampleArmed = false
+                self.eyedropperArmed = false
+                let duplicate = self.calibration.excludedColors.contains { existing in
+                    existing.hueDistance(to: color) < 10
+                        && abs(existing.saturation - color.saturation) < 0.22
+                        && abs(existing.value - color.value) < 0.22
+                }
+                if !duplicate {
+                    if self.calibration.excludedColors.count >= 8 {
+                        self.calibration.excludedColors.removeFirst()
+                    }
+                    self.calibration.excludedColors.append(color)
+                }
+                self.saveCalibration()
+                self.statusMessage = duplicate
+                    ? "Questo colore era già escluso."
+                    : "Oggetto escluso: non verrà più confuso con un'auto (\(self.calibration.excludedColors.count)/8)."
+            }
+        }
+    }
+
+    func clearExcludedColors() {
+        calibration.excludedColors.removeAll()
+        saveCalibration()
+        statusMessage = "Colori esclusi dimenticati."
     }
 
     func clearSecondaryColor(carIndex: Int) {
         guard roster.indices.contains(carIndex) else { return }
         roster[carIndex].secondaryColor = nil
+        roster[carIndex].colorProfile?.secondarySamples.removeAll()
         saveRoster()
     }
 
@@ -494,6 +724,8 @@ final class RaceViewModel: ObservableObject {
             green: Double(nsColor.greenComponent),
             blue: Double(nsColor.blueComponent)
         )
+        // A manual pick supersedes the old multi-sample statistics.
+        roster[carIndex].colorProfile = nil
         saveRoster()
     }
 
@@ -505,6 +737,7 @@ final class RaceViewModel: ObservableObject {
             green: Double(nsColor.greenComponent),
             blue: Double(nsColor.blueComponent)
         )
+        roster[carIndex].colorProfile?.secondarySamples.removeAll()
         saveRoster()
     }
 

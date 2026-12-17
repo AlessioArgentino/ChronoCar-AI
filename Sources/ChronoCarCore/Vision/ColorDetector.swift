@@ -1,3 +1,6 @@
+// Copyright 2026 Alessio Argentino
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 import CoreGraphics
 import CoreImage
@@ -15,8 +18,168 @@ public struct CarRegionSample: Equatable, Sendable {
     }
 }
 
+private struct ColorTarget {
+    let lab: LabColor
+    let chroma: LabColor
+    let chromaMagnitude: Double
+    let isAchromatic: Bool
+
+    init(hsv: HSVColor) {
+        let sample = ColorMath.sample(from: hsv)
+        self.lab = sample.lab
+        self.chroma = sample.chromatic
+        self.chromaMagnitude = sample.lab.chroma
+        self.isAchromatic = sample.lab.chroma < 12.0
+    }
+}
+
+/// Per-car colour matcher. Chromatic paints are compared in exposure-invariant
+/// Lab chromaticity space (uniform shadows/brightness changes barely move the
+/// distance), while achromatic paints (white/silver/grey/black) are compared by
+/// lightness with a strict chroma gate.
+private struct CarColorMatcher {
+    let primary: ColorTarget
+    let secondary: ColorTarget?
+    let threshold: Double
+    let achromaticGate: Double
+
+    init(primaryColor: HSVColor, secondaryColor: HSVColor?, threshold: Double) {
+        self.primary = ColorTarget(hsv: primaryColor)
+        self.secondary = secondaryColor.map { ColorTarget(hsv: $0) }
+        self.threshold = threshold
+        self.achromaticGate = max(7.0, threshold * 0.34)
+    }
+
+    func similarity(for sample: ColorSample) -> Double {
+        let p = Self.score(sample: sample, target: primary, threshold: threshold, achromaticGate: achromaticGate)
+        if let secondary {
+            let s = Self.score(sample: sample, target: secondary, threshold: threshold, achromaticGate: achromaticGate)
+            return max(p, s)
+        }
+        return p
+    }
+
+    private static func score(
+        sample: ColorSample,
+        target: ColorTarget,
+        threshold: Double,
+        achromaticGate: Double
+    ) -> Double {
+        if target.isAchromatic {
+            guard sample.lab.chroma <= 22.0 else { return 0 }
+            let dL = abs(sample.lab.l - target.lab.l)
+            guard dL <= achromaticGate else { return 0 }
+            let r = dL / achromaticGate
+            return max(0, 1 - r * r)
+        } else {
+            guard sample.lab.chroma >= max(4.0, target.chromaMagnitude * 0.22) else { return 0 }
+            let d = ColorMath.chromaticDistance(sample.chromatic, target.chroma)
+            guard d <= threshold else { return 0 }
+            let r = d / threshold
+            return max(0, 1 - r * r)
+        }
+    }
+}
+
+private struct ExcludedColorMatcher {
+    let targets: [ColorTarget]
+    let threshold: Double
+    let achromaticGate: Double
+
+    init(colors: [HSVColor], threshold: Double) {
+        self.targets = colors.map { ColorTarget(hsv: $0) }
+        self.threshold = threshold
+        self.achromaticGate = max(7.0, threshold * 0.34)
+    }
+
+    func matches(_ sample: ColorSample) -> Bool {
+        for target in targets {
+            if target.isAchromatic {
+                guard sample.lab.chroma <= 22.0 else { continue }
+                if abs(sample.lab.l - target.lab.l) <= achromaticGate { return true }
+            } else {
+                guard sample.lab.chroma >= max(4.0, target.chromaMagnitude * 0.22) else { continue }
+                if ColorMath.chromaticDistance(sample.chromatic, target.chroma) <= threshold { return true }
+            }
+        }
+        return false
+    }
+}
+
+private struct GridCell {
+    var count = 0
+    var sumX = 0
+    var sumY = 0
+    var minX = Int.max
+    var maxX = Int.min
+    var minY = Int.max
+    var maxY = Int.min
+    var carCounts: [Int]
+    var carScores: [Double]
+
+    init(carCount: Int) {
+        self.carCounts = [Int](repeating: 0, count: carCount)
+        self.carScores = [Double](repeating: 0, count: carCount)
+    }
+}
+
+private struct ForegroundCluster {
+    var count = 0
+    var sumX = 0
+    var sumY = 0
+    var minX = Int.max
+    var maxX = Int.min
+    var minY = Int.max
+    var maxY = Int.min
+    var carCounts: [Int]
+    var carScores: [Double]
+    var featurePrint: VNFeaturePrintObservation?
+
+    init(carCount: Int) {
+        self.carCounts = [Int](repeating: 0, count: carCount)
+        self.carScores = [Double](repeating: 0, count: carCount)
+    }
+}
+
+private struct CarCellStat {
+    var count = 0
+    var scoreSum = 0.0
+    var sumX = 0
+    var sumY = 0
+    var minX = Int.max
+    var maxX = Int.min
+    var minY = Int.max
+    var maxY = Int.min
+}
+
+private struct CarCluster {
+    let carIdx: Int
+    var count: Int
+    var scoreSum: Double
+    var sumX: Int
+    var sumY: Int
+    var minX: Int
+    var maxX: Int
+    var minY: Int
+    var maxY: Int
+}
+
+private struct DetectionCandidate {
+    let carIdx: Int
+    let score: Double
+    let colorScore: Double
+    let visualScore: Double?
+    let box: CGRect
+    let center: NormalizedPoint
+    let pixelCount: Int
+}
+
 public enum ColorDetector {
-    /// Samples median/circular-averaged HSV color around a normalized top-left point.
+    /// Vision FeaturePrint similarity below which a colour-matching object is rejected.
+    private static let visualVetoThreshold = 0.28
+
+    // MARK: - Sampling / Calibration
+
     public static func sampleColor(
         from cgImage: CGImage,
         normalizedCenter: NormalizedPoint,
@@ -37,14 +200,32 @@ public enum ColorDetector {
             width: min(1.0, r * 2),
             height: min(1.0, r * 2)
         )
-        return sampleCarRegion(from: frame, normalizedRect: rect)?.primaryColor
+        return extractRegionSample(from: frame, normalizedRect: rect, includeFeaturePrint: false)?.sample.primaryColor
     }
 
-    /// Samples dominant primary color, optional secondary color (for two-tone cars), and Vision FeaturePrint ML embedding.
+    /// Samples dominant primary color, optional secondary color (two-tone cars), and Vision FeaturePrint embedding.
     public static func sampleCarRegion(
         from frame: PixelFrame,
         normalizedRect: CGRect
     ) -> CarRegionSample? {
+        extractRegionSample(from: frame, normalizedRect: normalizedRect, includeFeaturePrint: true)?.sample
+    }
+
+    public static func sampleCalibration(
+        from frame: PixelFrame,
+        normalizedRect: CGRect
+    ) -> CarCalibrationSample? {
+        guard let result = extractRegionSample(from: frame, normalizedRect: normalizedRect, includeFeaturePrint: true) else {
+            return nil
+        }
+        return CarCalibrationSample(sample: result.sample, profile: result.profile)
+    }
+
+    private static func extractRegionSample(
+        from frame: PixelFrame,
+        normalizedRect: CGRect,
+        includeFeaturePrint: Bool
+    ) -> (sample: CarRegionSample, profile: CarColorProfile)? {
         guard frame.width > 0, frame.height > 0 else { return nil }
         let clamped = CGRect(
             x: max(0.0, min(1.0, normalizedRect.minX)),
@@ -59,75 +240,102 @@ public enum ColorDetector {
         let maxY = min(frame.height - 1, Int(ceil(clamped.maxY * Double(frame.height))))
         guard minX <= maxX, minY <= maxY else { return nil }
 
-        let extractedColors: (HSVColor, HSVColor?)? = frame.withUnsafeBytes { ptr, bpr, isBGRA in
-            var allHSV: [HSVColor] = []
-            var chromaticHSV: [HSVColor] = []
-            allHSV.reserveCapacity((maxX - minX + 1) * (maxY - minY + 1))
-
-            for y in minY...maxY {
+        let binCount = 18
+        let collected: (bins: [[HSVColor]], achromatic: [HSVColor], chromaticCount: Int, total: Int)? = frame.withUnsafeBytes { ptr, bpr, isBGRA in
+            var bins = [[HSVColor]](repeating: [], count: binCount)
+            var achromatic: [HSVColor] = []
+            var chromaticCount = 0
+            var total = 0
+            // Subsample large regions so calibration drag-boxes stay interactive.
+            let step = max(1, max(maxX - minX + 1, maxY - minY + 1) / 90)
+            var y = minY
+            while y <= maxY {
                 let row = ptr + y * bpr
-                for x in minX...maxX {
+                var x = minX
+                while x <= maxX {
                     let off = x * 4
                     let (r, g, b) = readRGB(row: row, off: off, isBGRA: isBGRA)
                     let hsv = fastRGBToHSV(r: r, g: g, b: b)
-                    allHSV.append(hsv)
-                    if hsv.saturation >= 0.20 && hsv.value >= 0.16 {
-                        chromaticHSV.append(hsv)
+                    let lab = ColorMath.lab(red: r, green: g, blue: b)
+                    total += 1
+                    if lab.chroma >= 8.0 && hsv.saturation >= 0.16 && hsv.value >= 0.10 {
+                        let bin = min(binCount - 1, max(0, Int(hsv.hue / 20.0)))
+                        bins[bin].append(hsv)
+                        chromaticCount += 1
+                    } else {
+                        achromatic.append(hsv)
                     }
+                    x += step
                 }
+                y += step
             }
+            return (bins, achromatic, chromaticCount, total)
+        }
 
-            let pool = chromaticHSV.count >= 8 ? chromaticHSV : allHSV
-            guard !pool.isEmpty else { return nil }
+        guard let collected, collected.total > 0 else { return nil }
 
-            // 18-bin Hue histogram (20 degrees per bin) to separate primary & secondary livery colors
-            let binCount = 18
-            var bins = [[HSVColor]](repeating: [], count: binCount)
-            for c in pool {
-                let bin = min(binCount - 1, max(0, Int(c.hue / 20.0)))
-                bins[bin].append(c)
-            }
+        var primarySamples: [HSVColor] = []
+        var secondarySamples: [HSVColor] = []
 
-            // Merge adjacent non-empty bins around the peak to form primary cluster
-            let sortedBins = bins.enumerated().sorted { $0.element.count > $1.element.count }
+        if collected.chromaticCount >= max(4, Int(Double(collected.total) * 0.06)) {
+            let sortedBins = collected.bins.enumerated().sorted { $0.element.count > $1.element.count }
             guard let topBin = sortedBins.first, !topBin.element.isEmpty else { return nil }
 
-            var primarySamples: [HSVColor] = []
+            var primaryPool: [HSVColor] = []
             for offset in -1...1 {
                 let b = (topBin.offset + offset + binCount) % binCount
-                primarySamples.append(contentsOf: bins[b])
+                primaryPool.append(contentsOf: collected.bins[b])
             }
-            let primary = circularAverageHSV(primarySamples)
+            primarySamples = subsample(primaryPool, maxCount: 24)
+            guard let primaryMedian = CarColorProfile.robustHSV(from: primarySamples) else { return nil }
 
-            // Look for a distinct secondary color (> 35° away, >= 14% of chromatic pool)
-            var secondary: HSVColor? = nil
-            let secondaryCandidate = sortedBins.first { entry in
-                guard !entry.element.isEmpty else { return false }
-                let avg = circularAverageHSV(entry.element)
-                return primary.hueDistance(to: avg) >= 35.0
-            }
-            if let sec = secondaryCandidate {
-                var secSamples: [HSVColor] = []
+            for entry in sortedBins.dropFirst() where !entry.element.isEmpty {
+                let share = Double(entry.element.count) / Double(max(1, collected.chromaticCount))
+                guard share >= 0.12 else { continue }
+                let entryMedian = CarColorProfile.robustHSV(from: subsample(entry.element, maxCount: 16))
+                let hueDist = entryMedian.map { primaryMedian.hueDistance(to: $0) } ?? 0
+                guard hueDist >= 32.0 else { continue }
+
+                var secondaryPool: [HSVColor] = []
                 for offset in -1...1 {
-                    let b = (sec.offset + offset + binCount) % binCount
-                    guard !bins[b].isEmpty else { continue }
-                    let avg = circularAverageHSV(bins[b])
-                    if primary.hueDistance(to: avg) >= 35.0 {
-                        secSamples.append(contentsOf: bins[b])
+                    let b = (entry.offset + offset + binCount) % binCount
+                    guard !collected.bins[b].isEmpty else { continue }
+                    if let binMedian = CarColorProfile.robustHSV(from: subsample(collected.bins[b], maxCount: 16)),
+                       primaryMedian.hueDistance(to: binMedian) >= 32.0 {
+                        secondaryPool.append(contentsOf: collected.bins[b])
                     }
                 }
-                if Double(secSamples.count) / Double(pool.count) >= 0.14 {
-                    secondary = circularAverageHSV(secSamples)
+                if !secondaryPool.isEmpty {
+                    secondarySamples = subsample(secondaryPool, maxCount: 16)
+                    break
                 }
             }
+        } else {
+            let pool = collected.achromatic.isEmpty
+                ? collected.bins.flatMap { $0 }
+                : collected.achromatic
+            primarySamples = subsample(pool, maxCount: 24)
+        }
 
-            return (primary, secondary)
-        } ?? nil
-
-        guard let (primary, secondary) = extractedColors else { return nil }
-        let featureData = VisualCarMatcher.extractFeaturePrintData(from: frame, normalizedRect: clamped)
-        return CarRegionSample(primaryColor: primary, secondaryColor: secondary, featurePrintData: featureData)
+        guard let primaryColor = CarColorProfile.robustHSV(from: primarySamples) else { return nil }
+        let profile = CarColorProfile(
+            primarySamples: primarySamples,
+            secondarySamples: secondarySamples,
+            passes: 1
+        )
+        let secondaryColor = profile.secondaryColor
+        let featureData = includeFeaturePrint
+            ? VisualCarMatcher.extractFeaturePrintData(from: frame, normalizedRect: clamped)
+            : nil
+        let sample = CarRegionSample(
+            primaryColor: primaryColor,
+            secondaryColor: secondaryColor,
+            featurePrintData: featureData
+        )
+        return (sample, profile)
     }
+
+    // MARK: - Detection
 
     public static func detect(
         in cgImage: CGImage,
@@ -152,56 +360,52 @@ public enum ColorDetector {
         cars: [CarProfile],
         calibration: CalibrationConfig,
         includeDebugMask: Bool = false,
-        backgroundFrame: PixelFrame? = nil
+        backgroundFrame: PixelFrame? = nil,
+        highlightCarNumber: Int? = nil
     ) -> FrameAnalysisResult {
         let startClock = CFAbsoluteTimeGetCurrent()
         let enabledCars = cars.filter(\.isEnabled)
         guard frame.width > 0, frame.height > 0, !enabledCars.isEmpty else {
-            return FrameAnalysisResult(
-                timestamp: timestamp,
-                technology: .color,
-                detections: [],
-                processingDurationMs: 0,
-                debugMaskImage: nil
-            )
+            return emptyResult(timestamp: timestamp)
         }
 
-        // Extended tracking zone around corridor so fast cars stepping past boundary are still tracked
         let trackingHalfWidth = calibration.corridorHalfWidth * 1.65
         let roi = corridorBoundingBox(calibration: calibration, halfWidth: trackingHalfWidth)
         let minX = max(0, Int(floor(roi.minX * Double(frame.width))))
         let maxX = min(frame.width - 1, Int(ceil(roi.maxX * Double(frame.width))))
         let minY = max(0, Int(floor(roi.minY * Double(frame.height))))
         let maxY = min(frame.height - 1, Int(ceil(roi.maxY * Double(frame.height))))
-
         guard minX <= maxX, minY <= maxY else {
-            return FrameAnalysisResult(
-                timestamp: timestamp,
-                technology: .color,
-                detections: [],
-                processingDurationMs: 0,
-                debugMaskImage: nil
-            )
+            return emptyResult(timestamp: timestamp)
         }
 
-        let stride = max(1, frame.width / 640)
+        let legacyScale = min(1.6, max(0.6, calibration.hueTolerance / 14.0))
+        let toleranceScale = calibration.sensitivity.distanceFactor * legacyScale
+        let matchers: [CarColorMatcher] = enabledCars.map { car in
+            let primaryColor = car.colorProfile?.primaryColor ?? car.calibratedColor
+            let secondaryColor = car.colorProfile?.secondaryColor ?? car.secondaryColor
+            let spreadBonus: Double
+            if let profile = car.colorProfile, profile.primarySamples.count > 1 {
+                spreadBonus = min(6.0, profile.spreadLab * 0.5)
+            } else {
+                spreadBonus = 0
+            }
+            let threshold = min(58.0, max(12.0, 28.0 * toleranceScale + spreadBonus))
+            return CarColorMatcher(primaryColor: primaryColor, secondaryColor: secondaryColor, threshold: threshold)
+        }
+        let excludedMatcher: ExcludedColorMatcher? = calibration.excludedColors.isEmpty
+            ? nil
+            : ExcludedColorMatcher(
+                colors: calibration.excludedColors,
+                threshold: min(46.0, max(12.0, 24.0 * toleranceScale))
+            )
+
+        let stride = max(1, frame.width / 320)
         let effectiveMinBlobPixels = max(6, calibration.minBlobPixelCount / (stride * stride))
-        let cellSize = max(4, min(frame.width, frame.height) / 90)
+        let cellSize = max(6, min(frame.width, frame.height) / 50)
         let gridCols = (frame.width + cellSize - 1) / cellSize
         let gridRows = (frame.height + cellSize - 1) / cellSize
 
-        struct CellStat {
-            var count: Int = 0
-            var sumX: Int = 0
-            var sumY: Int = 0
-            var minX: Int = Int.max
-            var maxX: Int = Int.min
-            var minY: Int = Int.max
-            var maxY: Int = Int.min
-            var carVotes: [Double] // weighted color match score per enabled car
-        }
-
-        var cells: [Int: CellStat] = [:]
         let wDouble = Double(frame.width)
         let hDouble = Double(frame.height)
         let ax = calibration.finishLineStart.x
@@ -211,269 +415,522 @@ public enum ColorDetector {
         let lenSq = max(1e-12, dx * dx + dy * dy)
         let len = sqrt(lenSq)
 
+        let useML = calibration.useVisualMLMatching && enabledCars.contains(where: \.hasVisualModel)
         let hasValidBG = calibration.useBackgroundSubtraction
             && backgroundFrame != nil
-            && backgroundFrame!.width == frame.width
-            && backgroundFrame!.height == frame.height
+            && backgroundFrame!.width > 0
+            && backgroundFrame!.height > 0
+        let collectForegroundForML = hasValidBG && useML
+
+        var bgGain = 1.0
+        if hasValidBG, let bg = backgroundFrame {
+            bgGain = estimateGain(frame: frame, background: bg, calibration: calibration)
+        }
+        var bgXMap: [Int] = []
+        var bgYMap: [Int] = []
+        if hasValidBG, let bg = backgroundFrame {
+            let bgW = bg.width
+            let bgH = bg.height
+            bgXMap = (0..<frame.width).map { min(bgW - 1, ($0 * bgW) / frame.width) }
+            bgYMap = (0..<frame.height).map { min(bgH - 1, ($0 * bgH) / frame.height) }
+        }
 
         var maskBuffer: [UInt8]? = includeDebugMask
             ? [UInt8](repeating: 0, count: frame.width * frame.height * 4)
             : nil
 
-        let scanBlock: (UnsafePointer<UInt8>?, Int, Bool) -> Void = { bgPtr, bgBpr, bgIsBGRA in
-            frame.withUnsafeBytes { ptr, bpr, isBGRA in
-                for y in Swift.stride(from: minY, through: maxY, by: stride) {
-                    let ny = (Double(y) + 0.5) / hDouble
-                    let py = ny - ay
-                    let row = ptr + y * bpr
-                    let bgRow = bgPtr.map { $0 + y * bgBpr }
+        var corridorPixels = 0
+        var bgSuppressedPixels = 0
+        var perCarCells = [[Int: CarCellStat]](repeating: [:], count: enabledCars.count)
+        var foregroundCells: [Int: GridCell] = [:]
+        var sims = [Double](repeating: 0.0, count: enabledCars.count)
 
-                    for x in Swift.stride(from: minX, through: maxX, by: stride) {
-                        let nx = (Double(x) + 0.5) / wDouble
-                        let px = nx - ax
-
-                        let t = (px * dx + py * dy) / lenSq
-                        if t < -0.10 || t > 1.10 { continue }
+        let scanPixels: (
+            _ ptr: UnsafePointer<UInt8>, _ bpr: Int, _ isBGRA: Bool,
+            _ bgPtr: UnsafePointer<UInt8>?, _ bgBpr: Int, _ bgIsBGRA: Bool
+        ) -> Void = { ptr, bpr, isBGRA, bgPtr, bgBpr, bgIsBGRA in
+            var y = minY
+            while y <= maxY {
+                let ny = (Double(y) + 0.5) / hDouble
+                let py = ny - ay
+                let row = ptr + y * bpr
+                let bgRow = bgPtr.map { $0 + bgYMap[y] * bgBpr }
+                var x = minX
+                while x <= maxX {
+                    let nx = (Double(x) + 0.5) / wDouble
+                    let px = nx - ax
+                    let t = (px * dx + py * dy) / lenSq
+                    if t >= -0.10 && t <= 1.10 {
                         let dist = abs((-dy * px + dx * py) / len)
-                        if dist > trackingHalfWidth { continue }
+                        if dist <= trackingHalfWidth {
+                            corridorPixels += 1
+                            let off = x * 4
+                            let (r, g, b) = readRGB(row: row, off: off, isBGRA: isBGRA)
 
-                        let off = x * 4
-                        let (r, g, b) = readRGB(row: row, off: off, isBGRA: isBGRA)
+                            var suppressed = false
+                            if let bgRow {
+                                let bx = bgXMap[x]
+                                let (br, bgc, bb) = readRGB(row: bgRow, off: bx * 4, isBGRA: bgIsBGRA)
+                                suppressed = isBackgroundLike(
+                                    r: r, g: g, b: b,
+                                    br: br, bg: bgc, bb: bb,
+                                    gain: bgGain,
+                                    sensitivity: calibration.backgroundSensitivity
+                                )
+                            }
+                            if suppressed {
+                                bgSuppressedPixels += 1
+                                if maskBuffer != nil {
+                                    let mOff = (y * frame.width + x) * 4
+                                    maskBuffer![mOff] = 35
+                                    maskBuffer![mOff + 1] = 80
+                                    maskBuffer![mOff + 2] = 190
+                                    maskBuffer![mOff + 3] = 70
+                                }
+                                x += stride
+                                continue
+                            }
 
-                        var isForeground = false
-                        if let bgRow {
-                            let (br, bg, bb) = readRGB(row: bgRow, off: off, isBGRA: bgIsBGRA)
-                            let diff = max(abs(r - br), max(abs(g - bg), abs(b - bb)))
-                            if diff >= calibration.backgroundSensitivity {
-                                // Shadow suppression: if pixel simply got darker with nearly identical
-                                // normalized RGB chromaticity, it is a shadow on the track, not a car.
-                                let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                                let bgLuma = 0.299 * br + 0.587 * bg + 0.114 * bb
-                                if luma < bgLuma * 0.96 {
-                                    let lSafe = max(0.04, luma)
-                                    let bgSafe = max(0.04, bgLuma)
-                                    let chromaDiff = max(
-                                        abs(r / lSafe - br / bgSafe),
-                                        max(abs(g / lSafe - bg / bgSafe), abs(b / lSafe - bb / bgSafe))
-                                    )
-                                    if chromaDiff >= 0.18 {
-                                        isForeground = true
+                            let sample = ColorMath.sample(red: r, green: g, blue: b)
+
+                            if let excludedMatcher, excludedMatcher.matches(sample) {
+                                if maskBuffer != nil {
+                                    let mOff = (y * frame.width + x) * 4
+                                    maskBuffer![mOff] = 255
+                                    maskBuffer![mOff + 1] = 140
+                                    maskBuffer![mOff + 2] = 20
+                                    maskBuffer![mOff + 3] = 90
+                                }
+                                x += stride
+                                continue
+                            }
+
+                            var anyMatch = false
+                            var bestSim = 0.0
+                            var bestIdx = -1
+                            let key = (y / cellSize) * gridCols + (x / cellSize)
+                            for idx in matchers.indices {
+                                let sim = matchers[idx].similarity(for: sample)
+                                sims[idx] = sim
+                                if sim > 0 {
+                                    anyMatch = true
+                                    if sim > bestSim {
+                                        bestSim = sim
+                                        bestIdx = idx
                                     }
-                                } else {
-                                    isForeground = true
+                                    var cell = perCarCells[idx][key] ?? CarCellStat()
+                                    cell.count += 1
+                                    cell.scoreSum += sim
+                                    cell.sumX += x
+                                    cell.sumY += y
+                                    if x < cell.minX { cell.minX = x }
+                                    if x > cell.maxX { cell.maxX = x }
+                                    if y < cell.minY { cell.minY = y }
+                                    if y > cell.maxY { cell.maxY = y }
+                                    perCarCells[idx][key] = cell
                                 }
                             }
-                        }
 
-                        let hsv = fastRGBToHSV(r: r, g: g, b: b)
-                        var votes = [Double](repeating: 0.0, count: enabledCars.count)
-                        var matchedAnyCarColor = false
+                            if collectForegroundForML {
+                                var fgCell = foregroundCells[key] ?? GridCell(carCount: enabledCars.count)
+                                fgCell.count += 1
+                                fgCell.sumX += x
+                                fgCell.sumY += y
+                                if x < fgCell.minX { fgCell.minX = x }
+                                if x > fgCell.maxX { fgCell.maxX = x }
+                                if y < fgCell.minY { fgCell.minY = y }
+                                if y > fgCell.maxY { fgCell.maxY = y }
+                                if anyMatch {
+                                    for idx in matchers.indices where sims[idx] > 0 {
+                                        fgCell.carCounts[idx] += 1
+                                        fgCell.carScores[idx] += sims[idx]
+                                    }
+                                }
+                                foregroundCells[key] = fgCell
+                            }
 
-                        for idx in 0..<enabledCars.count {
-                            let car = enabledCars[idx]
-                            let primarySim = pixelSimilarity(hsv: hsv, target: car.calibratedColor, calibration: calibration)
-                            let secondarySim = car.secondaryColor.map {
-                                pixelSimilarity(hsv: hsv, target: $0, calibration: calibration)
-                            } ?? 0.0
-                            let bestSim = max(primarySim, secondarySim)
-                            if bestSim > 0 {
-                                votes[idx] = bestSim
-                                matchedAnyCarColor = true
+                            if maskBuffer != nil, anyMatch {
+                                let mOff = (y * frame.width + x) * 4
+                                let highlight: Bool = {
+                                    guard let highlightCarNumber else { return false }
+                                    return enabledCars.indices.contains(bestIdx)
+                                        && enabledCars[bestIdx].carNumber == highlightCarNumber
+                                }()
+                                if highlight {
+                                    maskBuffer![mOff] = 255
+                                    maskBuffer![mOff + 1] = 240
+                                    maskBuffer![mOff + 2] = 80
+                                    maskBuffer![mOff + 3] = 215
+                                } else {
+                                    maskBuffer![mOff] = 60
+                                    maskBuffer![mOff + 1] = 220
+                                    maskBuffer![mOff + 2] = 160
+                                    maskBuffer![mOff + 3] = UInt8(110 + min(85, Int(bestSim * 85)))
+                                }
+                            }
+
+                            for idx in matchers.indices where sims[idx] != 0 {
+                                sims[idx] = 0
                             }
                         }
-
-                        guard isForeground || matchedAnyCarColor else { continue }
-
-                        let key = (y / cellSize) * gridCols + (x / cellSize)
-                        var cell = cells[key] ?? CellStat(carVotes: [Double](repeating: 0.0, count: enabledCars.count))
-                        cell.count += 1
-                        cell.sumX += x
-                        cell.sumY += y
-                        if x < cell.minX { cell.minX = x }
-                        if x > cell.maxX { cell.maxX = x }
-                        if y < cell.minY { cell.minY = y }
-                        if y > cell.maxY { cell.maxY = y }
-                        for idx in 0..<enabledCars.count {
-                            cell.carVotes[idx] += votes[idx]
-                        }
-                        cells[key] = cell
-
-                        if maskBuffer != nil {
-                            let mOff = (y * frame.width + x) * 4
-                            maskBuffer![mOff] = 60
-                            maskBuffer![mOff + 1] = 220
-                            maskBuffer![mOff + 2] = 160
-                            maskBuffer![mOff + 3] = 160
-                        }
                     }
+                    x += stride
                 }
+                y += stride
             }
         }
 
         if hasValidBG, let bg = backgroundFrame {
             bg.withUnsafeBytes { bgPtr, bgBpr, bgIsBGRA in
-                scanBlock(bgPtr, bgBpr, bgIsBGRA)
+                frame.withUnsafeBytes { ptr, bpr, isBGRA in
+                    scanPixels(ptr, bpr, isBGRA, bgPtr, bgBpr, bgIsBGRA)
+                }
             }
         } else {
-            scanBlock(nil, 0, false)
+            frame.withUnsafeBytes { ptr, bpr, isBGRA in
+                scanPixels(ptr, bpr, isBGRA, nil, 0, false)
+            }
         }
 
-        // Object-first clustering: group candidate pixels into physical car blobs (radius-2 bridge handles stripes/windshields)
-        struct Blob {
-            var count: Int
-            var center: NormalizedPoint
-            var box: CGRect
-            var carVotes: [Double]
-            var featurePrint: VNFeaturePrintObservation?
-        }
+        // MARK: - Per-car colour blob construction
 
-        var blobs: [Blob] = []
-        var visited = Set<Int>()
-        let maxReasonableBlobPixels = max(effectiveMinBlobPixels * 4, Int(Double(frame.width * frame.height) * 0.25) / (stride * stride))
+        func makeCluster(
+            from cells: [Int: CarCellStat],
+            carIdx: Int
+        ) -> [CarCluster] {
+            var visited = Set<Int>()
+            var clusters: [CarCluster] = []
+            for start in cells.keys.sorted() where !visited.contains(start) {
+                var queue = [start]
+                visited.insert(start)
+                var qIdx = 0
+                var cluster = CarCluster(
+                    carIdx: carIdx,
+                    count: 0,
+                    scoreSum: 0,
+                    sumX: 0,
+                    sumY: 0,
+                    minX: Int.max,
+                    maxX: Int.min,
+                    minY: Int.max,
+                    maxY: Int.min
+                )
+                while qIdx < queue.count {
+                    let key = queue[qIdx]
+                    qIdx += 1
+                    guard let cell = cells[key] else { continue }
+                    cluster.count += cell.count
+                    cluster.scoreSum += cell.scoreSum
+                    cluster.sumX += cell.sumX
+                    cluster.sumY += cell.sumY
+                    if cell.minX < cluster.minX { cluster.minX = cell.minX }
+                    if cell.maxX > cluster.maxX { cluster.maxX = cell.maxX }
+                    if cell.minY < cluster.minY { cluster.minY = cell.minY }
+                    if cell.maxY > cluster.maxY { cluster.maxY = cell.maxY }
 
-        for (startKey, _) in cells where !visited.contains(startKey) {
-            var queue = [startKey]
-            visited.insert(startKey)
-            var cCount = 0
-            var cSumX = 0
-            var cSumY = 0
-            var cMinX = Int.max
-            var cMaxX = Int.min
-            var cMinY = Int.max
-            var cMaxY = Int.min
-            var totalVotes = [Double](repeating: 0.0, count: enabledCars.count)
-
-            var qIdx = 0
-            while qIdx < queue.count {
-                let key = queue[qIdx]
-                qIdx += 1
-                guard let st = cells[key] else { continue }
-                cCount += st.count
-                cSumX += st.sumX
-                cSumY += st.sumY
-                cMinX = min(cMinX, st.minX)
-                cMaxX = max(cMaxX, st.maxX)
-                cMinY = min(cMinY, st.minY)
-                cMaxY = max(cMaxY, st.maxY)
-                for i in 0..<enabledCars.count {
-                    totalVotes[i] += st.carVotes[i]
-                }
-
-                let gx = key % gridCols
-                let gy = key / gridCols
-                for ny in max(0, gy - 2)...min(gridRows - 1, gy + 2) {
-                    for nx in max(0, gx - 2)...min(gridCols - 1, gx + 2) {
-                        let nKey = ny * gridCols + nx
-                        if cells[nKey] != nil && !visited.contains(nKey) {
-                            visited.insert(nKey)
-                            queue.append(nKey)
+                    let gx = key % gridCols
+                    let gy = key / gridCols
+                    let y0 = max(0, gy - 1)
+                    let y1 = min(gridRows - 1, gy + 1)
+                    let x0 = max(0, gx - 1)
+                    let x1 = min(gridCols - 1, gx + 1)
+                    var ny = y0
+                    while ny <= y1 {
+                        let base = ny * gridCols
+                        var nx = x0
+                        while nx <= x1 {
+                            let nKey = base + nx
+                            if nKey != key, !visited.contains(nKey), cells[nKey] != nil {
+                                visited.insert(nKey)
+                                queue.append(nKey)
+                            }
+                            nx += 1
                         }
+                        ny += 1
+                    }
+                }
+                if cluster.count > 0 {
+                    clusters.append(cluster)
+                }
+            }
+            return clusters
+        }
+
+        func mergeClusters(_ clusters: [CarCluster], maxGap: Int) -> [CarCluster] {
+            guard clusters.count > 1 else { return clusters }
+            var parent = Array(0..<clusters.count)
+            func find(_ x: Int) -> Int {
+                var r = x
+                while parent[r] != r {
+                    parent[r] = parent[parent[r]]
+                    r = parent[r]
+                }
+                return r
+            }
+            func union(_ a: Int, _ b: Int) {
+                let ra = find(a)
+                let rb = find(b)
+                if ra != rb { parent[rb] = ra }
+            }
+            for i in 0..<clusters.count {
+                for j in (i + 1)..<clusters.count {
+                    let a = clusters[i]
+                    let b = clusters[j]
+                    let gapX = max(a.minX - b.maxX - 1, b.minX - a.maxX - 1)
+                    let gapY = max(a.minY - b.maxY - 1, b.minY - a.maxY - 1)
+                    let horizontallyAdjacent = gapX >= 0 && gapX <= maxGap && gapY <= 0
+                    let verticallyAdjacent = gapY >= 0 && gapY <= maxGap && gapX <= 0
+                    if horizontallyAdjacent || verticallyAdjacent {
+                        if find(i) != find(j) { union(i, j) }
                     }
                 }
             }
-
-            guard cCount >= effectiveMinBlobPixels && cCount <= maxReasonableBlobPixels else { continue }
-
-            let cx = (Double(cSumX) / Double(cCount) + 0.5) / wDouble
-            let cy = (Double(cSumY) / Double(cCount) + 0.5) / hDouble
-            let box = CGRect(
-                x: Double(cMinX) / wDouble,
-                y: Double(cMinY) / hDouble,
-                width: Double(max(1, cMaxX - cMinX + 1)) / wDouble,
-                height: Double(max(1, cMaxY - cMinY + 1)) / hDouble
-            )
-
-            var fpObs: VNFeaturePrintObservation? = nil
-            let hasColorCandidate = (0..<enabledCars.count).contains { idx in
-                (totalVotes[idx] / Double(max(1, cCount))) >= 0.14
-            }
-            if hasColorCandidate && calibration.useVisualMLMatching && enabledCars.contains(where: \.hasVisualModel) {
-                if let cropCI = VisualCarMatcher.croppedCIImage(from: frame, normalizedRect: box, padding: 0.012) {
-                    fpObs = VisualCarMatcher.computeObservation(for: cropCI)
+            var merged: [Int: CarCluster] = [:]
+            for i in 0..<clusters.count {
+                let root = find(i)
+                let c = clusters[i]
+                if var acc = merged[root] {
+                    acc.count += c.count
+                    acc.scoreSum += c.scoreSum
+                    acc.sumX += c.sumX
+                    acc.sumY += c.sumY
+                    acc.minX = min(acc.minX, c.minX)
+                    acc.maxX = max(acc.maxX, c.maxX)
+                    acc.minY = min(acc.minY, c.minY)
+                    acc.maxY = max(acc.maxY, c.maxY)
+                    merged[root] = acc
+                } else {
+                    merged[root] = c
                 }
             }
-
-            blobs.append(Blob(
-                count: cCount,
-                center: NormalizedPoint(x: cx, y: cy),
-                box: box,
-                carVotes: totalVotes,
-                featurePrint: fpObs
-            ))
+            return merged.keys.sorted().compactMap { merged[$0] }
         }
 
-        // Score every (blob, car) pair and assign 1-to-1 greedily so two-tone cars NEVER double-trigger
-        struct CandidateMatch {
-            let blobIdx: Int
-            let carIdx: Int
-            let score: Double
+        func makeBox(_ minX: Int, _ maxX: Int, _ minY: Int, _ maxY: Int) -> CGRect {
+            let bw = Double(max(1, maxX - minX + 1)) / wDouble
+            let bh = Double(max(1, maxY - minY + 1)) / hDouble
+            return CGRect(
+                x: Double(minX) / wDouble,
+                y: Double(minY) / hDouble,
+                width: bw,
+                height: bh
+            )
         }
 
-        var candidates: [CandidateMatch] = []
-        for (bIdx, blob) in blobs.enumerated() {
-            for (cIdx, car) in enabledCars.enumerated() {
-                let coverage = Double(blob.carVotes[cIdx]) / Double(max(1, blob.count))
-                // Hard color gate: a colorless shadow or unrelated object must never be rescued by ML alone
-                guard coverage >= 0.14 else { continue }
-                // Two-tone bonus when car explicitly defines a secondary color vs solid car
-                let colorScore = min(1.0, coverage * (car.secondaryColor != nil ? 1.15 : 1.0))
+        func makeCenter(_ cluster: CarCluster) -> NormalizedPoint {
+            NormalizedPoint(
+                x: (Double(cluster.sumX) / Double(max(1, cluster.count)) + 0.5) / wDouble,
+                y: (Double(cluster.sumY) / Double(max(1, cluster.count)) + 0.5) / hDouble
+            )
+        }
 
-                let combinedScore: Double
-                if calibration.useVisualMLMatching, car.hasVisualModel, let obs = blob.featurePrint {
-                    let mlScore = VisualCarMatcher.bestSimilarity(
+        func makeBox(_ cluster: CarCluster) -> CGRect {
+            makeBox(cluster.minX, cluster.maxX, cluster.minY, cluster.maxY)
+        }
+
+        func passesShape(_ cluster: CarCluster) -> Bool {
+            guard cluster.count >= effectiveMinBlobPixels else { return false }
+            let box = makeBox(cluster)
+            let area = box.width * box.height
+            let aspectLong = max(box.width / max(box.height, 1e-6), box.height / max(box.width, 1e-6))
+            let sampledCols = Double(max(1, (cluster.maxX - cluster.minX + 1 + stride - 1) / stride))
+            let sampledRows = Double(max(1, (cluster.maxY - cluster.minY + 1 + stride - 1) / stride))
+            let fill = Double(cluster.count) / max(1.0, sampledCols * sampledRows)
+            guard area >= 0.00025, area <= 0.35 else { return false }
+            guard aspectLong >= 1.0, aspectLong <= 8.0 else { return false }
+            return fill >= 0.05
+        }
+
+        let mergeGapPx = max(10, Int((Double(max(frame.width, frame.height)) * 0.07).rounded()))
+
+        var allClusters: [CarCluster] = []
+        for carIdx in enabledCars.indices {
+            guard !perCarCells[carIdx].isEmpty else { continue }
+            let raw = makeCluster(from: perCarCells[carIdx], carIdx: carIdx)
+            let merged = mergeClusters(raw, maxGap: mergeGapPx)
+            for cluster in merged where passesShape(cluster) {
+                allClusters.append(cluster)
+            }
+        }
+
+        // Coverage: a car must account for most of the physical object it sits on.
+        // A stripe-only colour on a two-tone car is enclosed by the full-car blob
+        // of the actual car profile, so its own pixel count is diluted.
+        func isEnclosed(_ inner: CarCluster, in outer: CarCluster) -> Bool {
+            guard outer.count > inner.count else { return false }
+            let cx = Double(inner.sumX) / Double(max(1, inner.count))
+            let cy = Double(inner.sumY) / Double(max(1, inner.count))
+            guard cx >= Double(outer.minX) - 2, cx <= Double(outer.maxX) + 2,
+                  cy >= Double(outer.minY) - 2, cy <= Double(outer.maxY) + 2 else {
+                return false
+            }
+            let ix0 = Double(max(inner.minX, outer.minX))
+            let ix1 = Double(min(inner.maxX, outer.maxX))
+            let iy0 = Double(max(inner.minY, outer.minY))
+            let iy1 = Double(min(inner.maxY, outer.maxY))
+            let iw = max(0, ix1 - ix0 + 1)
+            let ih = max(0, iy1 - iy0 + 1)
+            let innerArea = Double(max(1, inner.maxX - inner.minX + 1)) * Double(max(1, inner.maxY - inner.minY + 1))
+            return (iw * ih) / max(1.0, innerArea) >= 0.70
+        }
+
+        func coverageDenominator(for cluster: CarCluster, all: [CarCluster]) -> Int {
+            var denominator = cluster.count
+            for other in all {
+                if other.carIdx == cluster.carIdx,
+                   other.minX == cluster.minX, other.maxX == cluster.maxX,
+                   other.minY == cluster.minY, other.maxY == cluster.maxY {
+                    continue
+                }
+                if isEnclosed(cluster, in: other), other.count > denominator {
+                    denominator = other.count
+                }
+            }
+            return denominator
+        }
+
+        // MARK: - Candidate scoring
+
+        var candidates: [DetectionCandidate] = []
+        candidates.reserveCapacity(allClusters.count)
+
+        for cluster in allClusters {
+            let carIdx = cluster.carIdx
+            let car = enabledCars[carIdx]
+            let box = makeBox(cluster)
+            let center = makeCenter(cluster)
+            let denominator = coverageDenominator(for: cluster, all: allClusters)
+            let coverage = Double(cluster.count) / Double(max(1, denominator))
+            guard coverage >= calibration.minBlobCoverage else { continue }
+            let meanSim = cluster.scoreSum / Double(max(1, cluster.count))
+            let colorScore = min(1.0, coverage * (0.55 + 0.45 * meanSim))
+
+            var score = colorScore
+            var visualScore: Double? = nil
+            if useML, car.hasVisualModel {
+                if let crop = VisualCarMatcher.croppedCIImage(from: frame, normalizedRect: box, padding: 0.012),
+                   let obs = VisualCarMatcher.computeObservation(for: crop) {
+                    let ml = VisualCarMatcher.bestSimilarity(
                         candidate: obs,
                         referenceSamplesData: car.appearanceSamplesData
                     )
+                    visualScore = ml
+                    guard ml >= Self.visualVetoThreshold else { continue }
                     let w = calibration.mlSimilarityWeight
-                    combinedScore = (1.0 - w) * colorScore + w * mlScore
-                } else {
-                    combinedScore = colorScore
+                    score = (1 - w) * colorScore + w * ml
                 }
+            }
+            guard score >= calibration.minMatchConfidence else { continue }
+            candidates.append(DetectionCandidate(
+                carIdx: carIdx,
+                score: score,
+                colorScore: colorScore,
+                visualScore: visualScore,
+                box: box,
+                center: center,
+                pixelCount: cluster.count
+            ))
+        }
 
-                if combinedScore >= calibration.minMatchConfidence {
-                    candidates.append(CandidateMatch(blobIdx: bIdx, carIdx: cIdx, score: combinedScore))
+        // Foreground/ML proposals: visual recognition can still pick a patterned car
+        // when calibrated colour covers only part of its body.
+        if collectForegroundForML {
+            let rawForeground = buildForegroundClusters(
+                from: foregroundCells,
+                gridCols: gridCols,
+                gridRows: gridRows
+            )
+            for var cluster in rawForeground {
+                let capacity = Double(max(1, (cluster.maxX - cluster.minX + 1) / stride))
+                    * Double(max(1, (cluster.maxY - cluster.minY + 1) / stride))
+                let fill = Double(cluster.count) / max(1.0, capacity)
+                guard fill >= 0.12 else { continue }
+                let box = makeBox(cluster.minX, cluster.maxX, cluster.minY, cluster.maxY)
+                guard let crop = VisualCarMatcher.croppedCIImage(from: frame, normalizedRect: box, padding: 0.012) else { continue }
+                cluster.featurePrint = VisualCarMatcher.computeObservation(for: crop)
+                guard let obs = cluster.featurePrint else { continue }
+                let center = NormalizedPoint(
+                    x: (Double(cluster.sumX) / Double(max(1, cluster.count)) + 0.5) / wDouble,
+                    y: (Double(cluster.sumY) / Double(max(1, cluster.count)) + 0.5) / hDouble
+                )
+                for carIdx in enabledCars.indices where enabledCars[carIdx].hasVisualModel {
+                    let car = enabledCars[carIdx]
+                    let ml = VisualCarMatcher.bestSimilarity(
+                        candidate: obs,
+                        referenceSamplesData: car.appearanceSamplesData
+                    )
+                    guard ml >= Self.visualVetoThreshold else { continue }
+                    let matched = cluster.carCounts[carIdx]
+                    let colorCoverage = Double(matched) / Double(max(1, cluster.count))
+                    let meanColor = matched > 0 ? cluster.carScores[carIdx] / Double(matched) : 0
+                    let colorScore = min(1.0, colorCoverage * (0.55 + 0.45 * meanColor))
+                    let w = calibration.mlSimilarityWeight
+                    let score: Double
+                    if colorCoverage < 0.05 {
+                        guard ml >= max(0.42, calibration.minMatchConfidence) else { continue }
+                        score = ml
+                    } else {
+                        score = (1 - w) * colorScore + w * ml
+                    }
+                    guard score >= calibration.minMatchConfidence else { continue }
+                    candidates.append(DetectionCandidate(
+                        carIdx: carIdx,
+                        score: score,
+                        colorScore: colorScore,
+                        visualScore: ml,
+                        box: box,
+                        center: center,
+                        pixelCount: cluster.count
+                    ))
                 }
             }
         }
 
-        candidates.sort { $0.score > $1.score }
-        var usedBlobs = Set<Int>()
+        candidates.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            if $0.pixelCount != $1.pixelCount { return $0.pixelCount > $1.pixelCount }
+            return $0.carIdx < $1.carIdx
+        }
         var usedCars = Set<Int>()
-        var detections: [CarDetection] = []
-
+        var accepted: [DetectionCandidate] = []
         for cand in candidates {
-            guard !usedBlobs.contains(cand.blobIdx), !usedCars.contains(cand.carIdx) else { continue }
-            usedBlobs.insert(cand.blobIdx)
+            guard !usedCars.contains(cand.carIdx) else { continue }
+            if accepted.contains(where: { overlapFraction($0.box, cand.box) > 0.45 }) { continue }
             usedCars.insert(cand.carIdx)
+            accepted.append(cand)
+        }
 
-            let blob = blobs[cand.blobIdx]
+        var detections: [CarDetection] = []
+        detections.reserveCapacity(accepted.count)
+        for cand in accepted {
             let car = enabledCars[cand.carIdx]
-            detections.append(
-                CarDetection(
-                    carId: car.id,
-                    carNumber: car.carNumber,
-                    center: blob.center,
-                    boundingBox: blob.box,
-                    confidence: min(1.0, cand.score),
-                    technology: .color
-                )
-            )
-
-            // Tint debug mask bounding box in the assigned car's RGB color
+            detections.append(CarDetection(
+                carId: car.id,
+                carNumber: car.carNumber,
+                center: cand.center,
+                boundingBox: cand.box,
+                confidence: min(1.0, max(0.0, cand.score)),
+                technology: .color,
+                colorConfidence: min(1.0, max(0.0, cand.colorScore)),
+                visualConfidence: cand.visualScore.map { min(1.0, max(0.0, $0)) }
+            ))
             if maskBuffer != nil {
-                let rgb = car.calibratedColor.rgbComponents
-                let bx0 = max(0, Int(floor(blob.box.minX * wDouble)))
-                let bx1 = min(frame.width - 1, Int(ceil(blob.box.maxX * wDouble)))
-                let by0 = max(0, Int(floor(blob.box.minY * hDouble)))
-                let by1 = min(frame.height - 1, Int(ceil(blob.box.maxY * hDouble)))
-                for y in by0...by1 {
-                    for x in bx0...bx1 {
-                        let mOff = (y * frame.width + x) * 4
-                        if maskBuffer![mOff + 3] > 0 {
-                            maskBuffer![mOff] = UInt8(min(255, max(0, Int(rgb.red * 255))))
-                            maskBuffer![mOff + 1] = UInt8(min(255, max(0, Int(rgb.green * 255))))
-                            maskBuffer![mOff + 2] = UInt8(min(255, max(0, Int(rgb.blue * 255))))
-                            maskBuffer![mOff + 3] = 215
+                let colorHSV = car.colorProfile?.primaryColor ?? car.calibratedColor
+                let rgb = colorHSV.rgbComponents
+                let bx0 = max(0, Int(floor(cand.box.minX * wDouble)))
+                let bx1 = min(frame.width - 1, Int(ceil(cand.box.maxX * wDouble)))
+                let by0 = max(0, Int(floor(cand.box.minY * hDouble)))
+                let by1 = min(frame.height - 1, Int(ceil(cand.box.maxY * hDouble)))
+                if bx0 <= bx1, by0 <= by1 {
+                    for y in by0...by1 {
+                        for x in bx0...bx1 {
+                            let mOff = (y * frame.width + x) * 4
+                            if maskBuffer![mOff + 3] > 0 {
+                                maskBuffer![mOff] = UInt8(min(255, max(0, Int(rgb.red * 255))))
+                                maskBuffer![mOff + 1] = UInt8(min(255, max(0, Int(rgb.green * 255))))
+                                maskBuffer![mOff + 2] = UInt8(min(255, max(0, Int(rgb.blue * 255))))
+                                maskBuffer![mOff + 3] = 225
+                            }
                         }
                     }
                 }
@@ -485,14 +942,74 @@ public enum ColorDetector {
         }
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startClock) * 1000.0
+        let suppressedRatio: Double? = hasValidBG
+            ? Double(bgSuppressedPixels) / Double(max(1, corridorPixels))
+            : nil
         return FrameAnalysisResult(
             timestamp: timestamp,
             technology: .color,
             detections: detections,
             processingDurationMs: elapsedMs,
-            debugMaskImage: maskImage
+            debugMaskImage: maskImage,
+            backgroundSuppressedRatio: suppressedRatio
         )
     }
+
+    // MARK: - Foreground clustering (ML proposals)
+
+    private static func buildForegroundClusters(
+        from cells: [Int: GridCell],
+        gridCols: Int,
+        gridRows: Int
+    ) -> [ForegroundCluster] {
+        guard !cells.isEmpty else { return [] }
+        var visited = Set<Int>()
+        var clusters: [ForegroundCluster] = []
+        for start in cells.keys.sorted() where !visited.contains(start) {
+            var queue = [start]
+            visited.insert(start)
+            var qIdx = 0
+            var acc = ForegroundCluster(carCount: cells[start]?.carCounts.count ?? 0)
+            while qIdx < queue.count {
+                let key = queue[qIdx]
+                qIdx += 1
+                guard let cell = cells[key] else { continue }
+                acc.count += cell.count
+                acc.sumX += cell.sumX
+                acc.sumY += cell.sumY
+                if cell.minX < acc.minX { acc.minX = cell.minX }
+                if cell.maxX > acc.maxX { acc.maxX = cell.maxX }
+                if cell.minY < acc.minY { acc.minY = cell.minY }
+                if cell.maxY > acc.maxY { acc.maxY = cell.maxY }
+                for idx in cell.carCounts.indices {
+                    acc.carCounts[idx] += cell.carCounts[idx]
+                    acc.carScores[idx] += cell.carScores[idx]
+                }
+                let gx = key % gridCols
+                let gy = key / gridCols
+                let y0 = max(0, gy - 1)
+                let y1 = min(gridRows - 1, gy + 1)
+                let x0 = max(0, gx - 1)
+                let x1 = min(gridCols - 1, gx + 1)
+                for ny in y0...y1 {
+                    let base = ny * gridCols
+                    for nx in x0...x1 {
+                        let nKey = base + nx
+                        if nKey != key, !visited.contains(nKey), cells[nKey] != nil {
+                            visited.insert(nKey)
+                            queue.append(nKey)
+                        }
+                    }
+                }
+            }
+            if acc.count > 0 {
+                clusters.append(acc)
+            }
+        }
+        return clusters
+    }
+
+    // MARK: - Helpers
 
     public static func corridorBoundingBox(calibration: CalibrationConfig, halfWidth: Double? = nil) -> CGRect {
         let pad = (halfWidth ?? calibration.corridorHalfWidth) + 0.05
@@ -503,26 +1020,113 @@ public enum ColorDetector {
         return CGRect(x: minX, y: minY, width: max(0.01, maxX - minX), height: max(0.01, maxY - minY))
     }
 
-    // MARK: - Helpers
+    private static func emptyResult(timestamp: Double) -> FrameAnalysisResult {
+        FrameAnalysisResult(
+            timestamp: timestamp,
+            technology: .color,
+            detections: [],
+            processingDurationMs: 0,
+            debugMaskImage: nil,
+            backgroundSuppressedRatio: nil
+        )
+    }
 
-    private static func pixelSimilarity(hsv: HSVColor, target: HSVColor, calibration: CalibrationConfig) -> Double {
-        if target.saturation > 0.30 && hsv.saturation < 0.14 { return 0.0 }
-        if target.value > 0.25 && hsv.value < 0.12 { return 0.0 }
-        let dH = circularHueDist(hsv.hue, target.hue)
-        if dH > calibration.hueTolerance { return 0.0 }
-        let dS = abs(hsv.saturation - target.saturation)
-        if dS > calibration.saturationTolerance { return 0.0 }
-        let dV = abs(hsv.value - target.value)
-        if dV > calibration.valueTolerance { return 0.0 }
+    private static func overlapFraction(_ a: CGRect, _ b: CGRect) -> Double {
+        let inter = a.intersection(b)
+        guard !inter.isNull else { return 0 }
+        let areaA = a.width * a.height
+        let areaB = b.width * b.height
+        let minArea = min(areaA, areaB)
+        guard minArea > 1e-9 else { return 0 }
+        return Double(inter.width * inter.height) / Double(minArea)
+    }
 
-        let hNorm = dH / calibration.hueTolerance
-        let sNorm = dS / calibration.saturationTolerance
-        let vNorm = dV / calibration.valueTolerance
-        // Quadratic penalty strongly prefers exact hue matches (e.g. Yellow vs Green)
-        let hScore = max(0.0, 1.0 - hNorm * hNorm)
-        let sScore = max(0.0, 1.0 - sNorm * 0.6)
-        let vScore = max(0.0, 1.0 - vNorm * 0.4)
-        return hScore * 0.72 + sScore * 0.18 + vScore * 0.10
+    private static func isBackgroundLike(
+        r: Double, g: Double, b: Double,
+        br: Double, bg: Double, bb: Double,
+        gain: Double,
+        sensitivity: Double
+    ) -> Bool {
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b
+        let bgLuma = 0.299 * br + 0.587 * bg + 0.114 * bb
+        let expR = br * gain
+        let expG = bg * gain
+        let expB = bb * gain
+        let expLuma = bgLuma * gain
+        let lumaRatio = luma / max(0.02, expLuma)
+        let maxDiff = max(abs(r - expR), max(abs(g - expG), abs(b - expB)))
+        if maxDiff <= sensitivity && lumaRatio >= 0.60 && lumaRatio <= 1.50 {
+            return true
+        }
+        let l1 = max(0.02, luma)
+        let l2 = max(0.02, bgLuma)
+        let chromaDiff = max(
+            abs(r / l1 - br / l2),
+            max(abs(g / l1 - bg / l2), abs(b / l1 - bb / l2))
+        )
+        if chromaDiff <= 0.10 {
+            if lumaRatio >= 0.25 && lumaRatio <= 0.80 { return true }
+            if lumaRatio > 0.80 && lumaRatio <= 1.25 { return true }
+        }
+        return false
+    }
+
+    private static func estimateGain(
+        frame: PixelFrame,
+        background: PixelFrame,
+        calibration: CalibrationConfig
+    ) -> Double {
+        let trackingHalfWidth = calibration.corridorHalfWidth * 1.65
+        let roi = corridorBoundingBox(calibration: calibration, halfWidth: trackingHalfWidth)
+        let minX = max(0, Int(floor(roi.minX * Double(frame.width))))
+        let maxX = min(frame.width - 1, Int(ceil(roi.maxX * Double(frame.width))))
+        let minY = max(0, Int(floor(roi.minY * Double(frame.height))))
+        let maxY = min(frame.height - 1, Int(ceil(roi.maxY * Double(frame.height))))
+        guard minX <= maxX, minY <= maxY else { return 1.0 }
+        let step = max(1, min(frame.width, frame.height) / 48)
+        let bgW = background.width
+        let bgH = background.height
+        var ratios: [Double] = []
+        ratios.reserveCapacity(2048)
+        frame.withUnsafeBytes { ptr, bpr, isBGRA in
+            background.withUnsafeBytes { bgPtr, bgBpr, bgIsBGRA in
+                var y = minY
+                while y <= maxY {
+                    let row = ptr + y * bpr
+                    let by = min(bgH - 1, (y * bgH) / frame.height)
+                    let bgRow = bgPtr + by * bgBpr
+                    var x = minX
+                    while x <= maxX {
+                        let bx = min(bgW - 1, (x * bgW) / frame.width)
+                        let (r, g, b) = readRGB(row: row, off: x * 4, isBGRA: isBGRA)
+                        let (br, bg, bb) = readRGB(row: bgRow, off: bx * 4, isBGRA: bgIsBGRA)
+                        let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                        let bgLuma = 0.299 * br + 0.587 * bg + 0.114 * bb
+                        if bgLuma > 0.08 && luma > 0.03 {
+                            ratios.append(luma / bgLuma)
+                        }
+                        x += step
+                    }
+                    y += step
+                }
+            }
+        }
+        guard ratios.count >= 8 else { return 1.0 }
+        ratios.sort()
+        let median = ratios[ratios.count / 2]
+        return min(4.0, max(0.25, median))
+    }
+
+    private static func subsample(_ samples: [HSVColor], maxCount: Int) -> [HSVColor] {
+        guard samples.count > maxCount, maxCount > 0 else { return samples }
+        var out: [HSVColor] = []
+        out.reserveCapacity(maxCount)
+        let step = Double(samples.count) / Double(maxCount)
+        for i in 0..<maxCount {
+            let idx = min(samples.count - 1, Int(Double(i) * step))
+            out.append(samples[idx])
+        }
+        return out
     }
 
     private static func readRGB(row: UnsafePointer<UInt8>, off: Int, isBGRA: Bool) -> (Double, Double, Double) {
@@ -531,33 +1135,6 @@ public enum ColorDetector {
         } else {
             return (Double(row[off]) / 255.0, Double(row[off + 1]) / 255.0, Double(row[off + 2]) / 255.0)
         }
-    }
-
-    private static func circularAverageHSV(_ samples: [HSVColor]) -> HSVColor {
-        guard !samples.isEmpty else { return HSVColor(hue: 0, saturation: 0, value: 0) }
-        var sinSum = 0.0
-        var cosSum = 0.0
-        var sats: [Double] = []
-        var vals: [Double] = []
-        sats.reserveCapacity(samples.count)
-        vals.reserveCapacity(samples.count)
-        for hsv in samples {
-            let rad = hsv.hue * .pi / 180.0
-            let w = max(0.05, hsv.saturation)
-            sinSum += sin(rad) * w
-            cosSum += cos(rad) * w
-            sats.append(hsv.saturation)
-            vals.append(hsv.value)
-        }
-        var meanHue = atan2(sinSum, cosSum) * 180.0 / .pi
-        if meanHue < 0 { meanHue += 360.0 }
-        sats.sort()
-        vals.sort()
-        return HSVColor(
-            hue: meanHue,
-            saturation: sats[sats.count / 2],
-            value: vals[vals.count / 2]
-        )
     }
 
     private static func fastRGBToHSV(r: Double, g: Double, b: Double) -> HSVColor {
@@ -577,11 +1154,6 @@ public enum ColorDetector {
         }
         let s = maxC > 1e-6 ? (delta / maxC) : 0.0
         return HSVColor(hue: h, saturation: s, value: maxC)
-    }
-
-    private static func circularHueDist(_ a: Double, _ b: Double) -> Double {
-        let d = abs(a - b)
-        return min(d, 360.0 - d)
     }
 
     private static func makeMaskCGImage(buffer: [UInt8], width: Int, height: Int) -> CGImage? {

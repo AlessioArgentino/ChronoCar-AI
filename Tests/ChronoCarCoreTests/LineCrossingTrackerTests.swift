@@ -86,8 +86,8 @@ struct LineCrossingTrackerTests {
         #expect(second.count == 1)
     }
 
-    @Test("Triggers single-frame fast pass inside corridor when crossing in either direction")
-    func singleFrameFastPassInsideCentralBand() {
+    @Test("Ignores isolated single-frame detection on the finish line (no fast-pass counting)")
+    func singleFrameDetectionIsNotCounted() {
         let car = CarProfile.defaultRoster()[1]
         let config = CalibrationConfig(
             finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
@@ -98,8 +98,28 @@ struct LineCrossingTrackerTests {
         )
         var tracker = LineCrossingTracker()
 
-        // Car appears right on the finish line for a single frame (e.g. high-speed 1:43 pass)
+        // A single detection right on the line must not create a phantom lap.
         let hits = tracker.process(detections: [makeDetection(car: car, x: 0.502, y: 0.5)], timestamp: 3.0, calibration: config)
+        #expect(hits.isEmpty)
+    }
+
+    @Test("Moving across the finish line still counts even with a tiny centroid step on the crossing frame")
+    func continuousPassWithQuantizedStepStillCounts() {
+        let car = CarProfile.defaultRoster()[1]
+        let config = CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
+            finishLineEnd: NormalizedPoint(x: 0.5, y: 0.8),
+            corridorHalfWidth: 0.08,
+            crossingDirection: .either,
+            minLapIntervalSeconds: 2.0
+        )
+        var tracker = LineCrossingTracker()
+        // Car approaches the line over several frames...
+        #expect(tracker.process(detections: [makeDetection(car: car, x: 0.54, y: 0.5)], timestamp: 1.00, calibration: config).isEmpty)
+        #expect(tracker.process(detections: [makeDetection(car: car, x: 0.52, y: 0.5)], timestamp: 1.02, calibration: config).isEmpty)
+        #expect(tracker.process(detections: [makeDetection(car: car, x: 0.5005, y: 0.5)], timestamp: 1.04, calibration: config).isEmpty)
+        // ...then a quantised centroid step of <0.004 crosses the line.
+        let hits = tracker.process(detections: [makeDetection(car: car, x: 0.499, y: 0.5)], timestamp: 1.06, calibration: config)
         #expect(hits.count == 1)
     }
 

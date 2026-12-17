@@ -16,6 +16,41 @@ public enum CrossingDirection: String, Codable, CaseIterable, Sendable {
     case either
 }
 
+/// Single user-facing precision control replacing the raw HSV tolerance sliders.
+/// Internally scales the Lab distance gate; existing HSV fields remain as advanced overrides.
+public enum CalibrationSensitivity: String, Codable, CaseIterable, Sendable, Identifiable {
+    case prudent
+    case balanced
+    case permissive
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .prudent: return "Prudente"
+        case .balanced: return "Bilanciata"
+        case .permissive: return "Permissiva"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .prudent: return "Massima affidabilità: ignora colori solo vagamente simili"
+        case .balanced: return "Equilibrata per la maggior parte delle piste (consigliata)"
+        case .permissive: return "Accetta variazioni di luce/colore più ampie, più falsi positivi"
+        }
+    }
+
+    /// Multiplier applied to the perceptual colour distance threshold.
+    public var distanceFactor: Double {
+        switch self {
+        case .prudent: return 0.75
+        case .balanced: return 1.0
+        case .permissive: return 1.25
+        }
+    }
+}
+
 public struct PointLineGeometry: Equatable, Sendable {
     /// Signed perpendicular distance in normalized [0..1] frame space.
     /// Positive on the left-hand normal side of segment A -> B.
@@ -43,6 +78,14 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
     public var useVisualMLMatching: Bool
     public var mlSimilarityWeight: Double
     public var minMatchConfidence: Double
+    /// Global precision preset (drives the perceptual Lab distance gate).
+    public var sensitivity: CalibrationSensitivity
+    /// Minimum fraction of a blob's matched pixels that must belong to the assigned car.
+    public var minBlobCoverage: Double
+    /// Objects that stay within a tiny radius for this many seconds are treated as static and ignored.
+    public var staticObjectSeconds: Double
+    /// Learned "this is not a car" colour swatches (cones, flags, track decorations...).
+    public var excludedColors: [HSVColor]
 
     // Micro-QR detection tuning
     public var qrUpscaleFactor: Double
@@ -60,9 +103,13 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         minBlobPixelCount: Int = 35,
         useBackgroundSubtraction: Bool = true,
         backgroundSensitivity: Double = 0.16,
-        useVisualMLMatching: Bool = false,
+        useVisualMLMatching: Bool = true,
         mlSimilarityWeight: Double = 0.50,
         minMatchConfidence: Double = 0.35,
+        sensitivity: CalibrationSensitivity = .balanced,
+        minBlobCoverage: Double = 0.45,
+        staticObjectSeconds: Double = 1.0,
+        excludedColors: [HSVColor] = [],
         qrUpscaleFactor: Double = 2.5,
         qrRequireFinishCorridor: Bool = true
     ) {
@@ -80,6 +127,10 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         self.useVisualMLMatching = useVisualMLMatching
         self.mlSimilarityWeight = min(1.0, max(0.0, mlSimilarityWeight))
         self.minMatchConfidence = min(0.85, max(0.10, minMatchConfidence))
+        self.sensitivity = sensitivity
+        self.minBlobCoverage = min(0.95, max(0.10, minBlobCoverage))
+        self.staticObjectSeconds = min(10.0, max(0.25, staticObjectSeconds))
+        self.excludedColors = Array(excludedColors.prefix(8))
         self.qrUpscaleFactor = min(4.0, max(1.0, qrUpscaleFactor))
         self.qrRequireFinishCorridor = qrRequireFinishCorridor
     }
@@ -88,6 +139,7 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         case finishLineStart, finishLineEnd, corridorHalfWidth, crossingDirection, minLapIntervalSeconds
         case hueTolerance, saturationTolerance, valueTolerance, minBlobPixelCount
         case useBackgroundSubtraction, backgroundSensitivity, useVisualMLMatching, mlSimilarityWeight, minMatchConfidence
+        case sensitivity, minBlobCoverage, staticObjectSeconds, excludedColors
         case qrUpscaleFactor, qrRequireFinishCorridor
     }
 
@@ -108,6 +160,10 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         useVisualMLMatching = try c.decodeIfPresent(Bool.self, forKey: .useVisualMLMatching) ?? defaults.useVisualMLMatching
         mlSimilarityWeight = try c.decodeIfPresent(Double.self, forKey: .mlSimilarityWeight) ?? defaults.mlSimilarityWeight
         minMatchConfidence = try c.decodeIfPresent(Double.self, forKey: .minMatchConfidence) ?? defaults.minMatchConfidence
+        sensitivity = try c.decodeIfPresent(CalibrationSensitivity.self, forKey: .sensitivity) ?? defaults.sensitivity
+        minBlobCoverage = try c.decodeIfPresent(Double.self, forKey: .minBlobCoverage) ?? defaults.minBlobCoverage
+        staticObjectSeconds = try c.decodeIfPresent(Double.self, forKey: .staticObjectSeconds) ?? defaults.staticObjectSeconds
+        excludedColors = try c.decodeIfPresent([HSVColor].self, forKey: .excludedColors) ?? defaults.excludedColors
         qrUpscaleFactor = try c.decodeIfPresent(Double.self, forKey: .qrUpscaleFactor) ?? defaults.qrUpscaleFactor
         qrRequireFinishCorridor = try c.decodeIfPresent(Bool.self, forKey: .qrRequireFinishCorridor) ?? defaults.qrRequireFinishCorridor
     }

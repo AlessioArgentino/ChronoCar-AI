@@ -74,6 +74,108 @@ public struct HSVColor: Codable, Equatable, Sendable, Hashable {
     }
 }
 
+/// Robust multi-sample color profile for a car, collected by dragging a box around
+/// the bodywork. Samples are stored in HSV (for compatibility/UI) and converted to
+/// Lab on demand for lighting-tolerant matching and automatic tolerance sizing.
+public struct CarColorProfile: Codable, Equatable, Sendable, Hashable {
+    public var primarySamples: [HSVColor]
+    public var secondarySamples: [HSVColor]
+    /// Number of calibration drags merged into this profile.
+    public var passes: Int
+
+    public init(primarySamples: [HSVColor] = [], secondarySamples: [HSVColor] = [], passes: Int = 0) {
+        self.primarySamples = primarySamples
+        self.secondarySamples = secondarySamples
+        self.passes = passes
+    }
+
+    public var isEmpty: Bool { primarySamples.isEmpty && secondarySamples.isEmpty }
+
+    public var primaryColor: HSVColor? {
+        Self.robustHSV(from: primarySamples)
+    }
+
+    public var secondaryColor: HSVColor? {
+        Self.robustHSV(from: secondarySamples)
+    }
+
+    /// 80th percentile Lab distance of the primary samples from their median:
+    /// a measure of how noisy/mixed the calibration sample was.
+    public var spreadLab: Double {
+        guard primarySamples.count > 1 else { return 0 }
+        let labs = primarySamples.map { ColorMath.lab(from: $0) }
+        let medianL = Self.median(labs.map(\.l))
+        let medianA = Self.median(labs.map(\.a))
+        let medianB = Self.median(labs.map(\.b))
+        let center = LabColor(l: medianL, a: medianA, b: medianB)
+        let distances = labs.map { ColorMath.deltaE($0, center) }.sorted()
+        let idx = min(distances.count - 1, Int(Double(distances.count - 1) * 0.8))
+        return distances[idx]
+    }
+
+    /// Merges another sampling pass, keeping a bounded reservoir of the most recent samples.
+    public mutating func merge(_ other: CarColorProfile, maxPrimary: Int = 48, maxSecondary: Int = 32) {
+        guard !other.isEmpty else { return }
+        primarySamples.append(contentsOf: other.primarySamples)
+        if primarySamples.count > maxPrimary {
+            primarySamples.removeFirst(primarySamples.count - maxPrimary)
+        }
+        if !other.secondarySamples.isEmpty {
+            secondarySamples.append(contentsOf: other.secondarySamples)
+            if secondarySamples.count > maxSecondary {
+                secondarySamples.removeFirst(secondarySamples.count - maxSecondary)
+            }
+        }
+        passes += max(1, other.passes)
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    /// Circularly averaged hue (saturation-weighted) with median saturation/value.
+    /// Falls back to achromatic hue 0 when the samples are grey/white/black.
+    static func robustHSV(from samples: [HSVColor]) -> HSVColor? {
+        guard !samples.isEmpty else { return nil }
+        var sinSum = 0.0
+        var cosSum = 0.0
+        var sats: [Double] = []
+        var vals: [Double] = []
+        sats.reserveCapacity(samples.count)
+        vals.reserveCapacity(samples.count)
+        for hsv in samples {
+            let rad = hsv.hue * .pi / 180.0
+            let w = max(0.05, hsv.saturation)
+            sinSum += sin(rad) * w
+            cosSum += cos(rad) * w
+            sats.append(hsv.saturation)
+            vals.append(hsv.value)
+        }
+        sats.sort()
+        vals.sort()
+        let medianS = sats[sats.count / 2]
+        let medianV = vals[vals.count / 2]
+        var meanHue = atan2(sinSum, cosSum) * 180.0 / .pi
+        if meanHue < 0 { meanHue += 360.0 }
+        if medianS < 0.12 { meanHue = 0 }
+        return HSVColor(hue: meanHue, saturation: medianS, value: medianV)
+    }
+}
+
+/// Result of one guided calibration pass: the sampled colors, optional secondary
+/// color and Vision FeaturePrint embedding (computed over the whole dragged box).
+public struct CarCalibrationSample: Equatable, Sendable {
+    public let sample: CarRegionSample
+    public let profile: CarColorProfile
+
+    public init(sample: CarRegionSample, profile: CarColorProfile) {
+        self.sample = sample
+        self.profile = profile
+    }
+}
+
 public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
     public var id: UUID
     public var carNumber: Int
@@ -84,6 +186,8 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
     public var appearanceSamplesData: [Data]
     public var qrPayload: String
     public var isEnabled: Bool
+    /// Multi-sample colour statistics collected via the guided calibration box.
+    public var colorProfile: CarColorProfile?
 
     public var hasVisualModel: Bool {
         !appearanceSamplesData.isEmpty
@@ -98,7 +202,8 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
         secondaryColor: HSVColor? = nil,
         appearanceSamplesData: [Data] = [],
         qrPayload: String,
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        colorProfile: CarColorProfile? = nil
     ) {
         self.id = id
         self.carNumber = carNumber
@@ -109,10 +214,11 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
         self.appearanceSamplesData = appearanceSamplesData
         self.qrPayload = qrPayload
         self.isEnabled = isEnabled
+        self.colorProfile = colorProfile
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, carNumber, name, driverName, calibratedColor, secondaryColor, appearanceSamplesData, qrPayload, isEnabled
+        case id, carNumber, name, driverName, calibratedColor, secondaryColor, appearanceSamplesData, qrPayload, isEnabled, colorProfile
     }
 
     public init(from decoder: Decoder) throws {
@@ -126,6 +232,7 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
         appearanceSamplesData = try container.decodeIfPresent([Data].self, forKey: .appearanceSamplesData) ?? []
         qrPayload = try container.decode(String.self, forKey: .qrPayload)
         isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        colorProfile = try container.decodeIfPresent(CarColorProfile.self, forKey: .colorProfile)
     }
 
     /// Provides 8 high-contrast default 1:43 RC car profiles with well-separated hues.

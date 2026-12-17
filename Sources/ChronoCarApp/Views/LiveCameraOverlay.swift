@@ -38,12 +38,13 @@ struct LiveCameraOverlay: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-                if viewModel.showDebugMask, let mask = viewModel.debugMaskImage {
+                if (viewModel.showDebugMask || viewModel.showBackgroundDifference || viewModel.showCalibrationPreview),
+                   let mask = viewModel.debugMaskImage {
                     Image(nsImage: mask)
                         .resizable()
                         .frame(width: videoRect.width, height: videoRect.height)
                         .position(x: videoRect.midX, y: videoRect.midY)
-                        .opacity(0.62)
+                        .opacity(viewModel.showBackgroundDifference ? 0.72 : 0.62)
                         .allowsHitTesting(false)
                 }
 
@@ -117,6 +118,59 @@ struct LiveCameraOverlay: View {
                             .padding(.vertical, 5)
                             .background(.ultraThinMaterial, in: Capsule())
                             .overlay(Capsule().stroke(Color.cyan.opacity(0.8), lineWidth: 1))
+                            .padding(10)
+                        }
+                }
+
+                // Negative sample layer ("this is not a car"): click or drag an object to ignore.
+                if viewModel.negativeSampleArmed {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    if dragStart == nil { dragStart = value.startLocation }
+                                    dragCurrent = value.location
+                                }
+                                .onEnded { value in
+                                    let start = dragStart ?? value.startLocation
+                                    let end = value.location
+                                    dragStart = nil
+                                    dragCurrent = nil
+
+                                    let dist = hypot(end.x - start.x, end.y - start.y)
+                                    let normRect: CGRect
+                                    if dist < 8 {
+                                        let norm = toNormalizedPoint(end, in: videoRect)
+                                        normRect = CGRect(
+                                            x: max(0.0, norm.x - 0.02),
+                                            y: max(0.0, norm.y - 0.02),
+                                            width: 0.04,
+                                            height: 0.04
+                                        )
+                                    } else {
+                                        let p1 = toNormalizedPoint(start, in: videoRect)
+                                        let p2 = toNormalizedPoint(end, in: videoRect)
+                                        normRect = CGRect(
+                                            x: min(p1.x, p2.x),
+                                            y: min(p1.y, p2.y),
+                                            width: max(0.015, abs(p2.x - p1.x)),
+                                            height: max(0.015, abs(p2.y - p1.y))
+                                        )
+                                    }
+                                    viewModel.addNegativeSample(normalizedRect: normRect)
+                                }
+                        )
+                        .overlay(alignment: .topLeading) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "nosign")
+                                Text("Clicca o trascina l'oggetto da ignorare (non è un'auto)")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.orange.opacity(0.8), lineWidth: 1))
                             .padding(10)
                         }
                 }
@@ -234,7 +288,7 @@ private struct FinishLineOverlay: View {
                 .allowsHitTesting(false)
             }
 
-            if !viewModel.eyedropperArmed {
+            if !viewModel.eyedropperArmed && !viewModel.negativeSampleArmed {
                 FinishLineHandle(viewModel: viewModel, isStart: true, videoRect: videoRect)
                 FinishLineHandle(viewModel: viewModel, isStart: false, videoRect: videoRect)
             }

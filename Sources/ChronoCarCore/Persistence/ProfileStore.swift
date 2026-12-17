@@ -21,6 +21,7 @@ public struct ProfileStore: Sendable {
     private static let rosterFilename = "roster.json"
     private static let calibrationFilename = "calibration.json"
     private static let raceConfigFilename = "raceConfig.json"
+    private static let backgroundFilename = "background.json"
 
     public func ensureDirectoryExists() throws {
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
@@ -59,6 +60,20 @@ public struct ProfileStore: Sendable {
 
     public func saveRaceConfig(_ config: RaceConfig) throws {
         try write(config, to: Self.raceConfigFilename)
+    }
+
+    // MARK: - Background reference
+
+    public func loadBackground() -> StoredBackgroundReference? {
+        read(StoredBackgroundReference.self, from: Self.backgroundFilename)
+    }
+
+    public func saveBackground(_ background: StoredBackgroundReference) throws {
+        try write(background, to: Self.backgroundFilename)
+    }
+
+    public func clearBackground() {
+        try? FileManager.default.removeItem(at: directoryURL.appendingPathComponent(Self.backgroundFilename))
     }
 
     // MARK: - JSON helpers

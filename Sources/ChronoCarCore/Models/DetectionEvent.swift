@@ -13,6 +13,8 @@ public struct CarDetection: Identifiable, Equatable, Sendable {
     public let confidence: Double
     public let technology: RecognitionTechnology
     public let decodedPayload: String?
+    public let colorConfidence: Double?
+    public let visualConfidence: Double?
 
     public init(
         id: UUID = UUID(),
@@ -22,7 +24,9 @@ public struct CarDetection: Identifiable, Equatable, Sendable {
         boundingBox: CGRect,
         confidence: Double,
         technology: RecognitionTechnology,
-        decodedPayload: String? = nil
+        decodedPayload: String? = nil,
+        colorConfidence: Double? = nil,
+        visualConfidence: Double? = nil
     ) {
         self.id = id
         self.carId = carId
@@ -32,6 +36,8 @@ public struct CarDetection: Identifiable, Equatable, Sendable {
         self.confidence = confidence
         self.technology = technology
         self.decodedPayload = decodedPayload
+        self.colorConfidence = colorConfidence
+        self.visualConfidence = visualConfidence
     }
 }
 
@@ -41,18 +47,22 @@ public struct FrameAnalysisResult: Sendable {
     public let detections: [CarDetection]
     public let processingDurationMs: Double
     public let debugMaskImage: CGImage?
+    /// Fraction of corridor pixels explained by the captured track background (nil when no background is active).
+    public let backgroundSuppressedRatio: Double?
 
     public init(
         timestamp: Double,
         technology: RecognitionTechnology,
         detections: [CarDetection],
         processingDurationMs: Double,
-        debugMaskImage: CGImage? = nil
+        debugMaskImage: CGImage? = nil,
+        backgroundSuppressedRatio: Double? = nil
     ) {
         self.timestamp = timestamp
         self.technology = technology
         self.detections = detections
         self.processingDurationMs = processingDurationMs
         self.debugMaskImage = debugMaskImage
+        self.backgroundSuppressedRatio = backgroundSuppressedRatio
     }
 }

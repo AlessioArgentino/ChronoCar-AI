@@ -27,9 +27,19 @@ public struct LineCrossingTracker: Sendable {
         var lastSignedDistance: Double
         var lastSeenTimestamp: Double
         var lastCrossingTimestamp: Double?
+        var observationCount: Int
+        var lastCenter: NormalizedPoint
+        var originCenter: NormalizedPoint
     }
 
     private var states: [UUID: TrackedCarState] = [:]
+
+    /// Maximum gap between observations that can still be considered the same
+    /// continuous pass across the line.
+    private let maxObservationGap: Double = 1.2
+    /// Minimum displacement between two observations to accept a sign change;
+    /// rejects sub-pixel centroid jitter from static objects (cones, signs...).
+    private let minCrossingDisplacement: Double = 0.004
 
     public init() {}
 
@@ -56,8 +66,14 @@ public struct LineCrossingTracker: Sendable {
             var state = states[detection.carId] ?? TrackedCarState(
                 lastSignedDistance: geom.signedDistance,
                 lastSeenTimestamp: timestamp - 999.0,
-                lastCrossingTimestamp: nil
+                lastCrossingTimestamp: nil,
+                observationCount: 0,
+                lastCenter: detection.center,
+                originCenter: detection.center
             )
+
+            let gap = timestamp - state.lastSeenTimestamp
+            let isContinuous = gap >= 0 && gap <= maxObservationGap && state.observationCount > 0
 
             let cooldownOK: Bool
             if let lastCross = state.lastCrossingTimestamp {
@@ -67,34 +83,48 @@ public struct LineCrossingTracker: Sendable {
             }
 
             var triggered = false
-            if cooldownOK {
-                let hasRecentObservation = (timestamp - state.lastSeenTimestamp) <= 1.2
-                if hasRecentObservation {
-                    let prev = state.lastSignedDistance
-                    let curr = geom.signedDistance
-                    let crossedForward = prev < 0 && curr >= 0
-                    let crossedReverse = prev > 0 && curr <= 0
-
-                    switch calibration.crossingDirection {
-                    case .forward:
-                        triggered = crossedForward
-                    case .reverse:
-                        triggered = crossedReverse
-                    case .either:
-                        triggered = crossedForward || crossedReverse
-                    }
-                } else if geom.isInsideCorridor {
-                    // Single-frame fast pass directly through the central trigger strip
-                    let centralBand = calibration.corridorHalfWidth * 0.45
-                    if calibration.crossingDirection == .either && abs(geom.signedDistance) <= centralBand {
-                        triggered = true
-                    }
+            if cooldownOK && isContinuous && state.observationCount >= 1 {
+                let prev = state.lastSignedDistance
+                let curr = geom.signedDistance
+                let displacement = hypot(
+                    detection.center.x - state.lastCenter.x,
+                    detection.center.y - state.lastCenter.y
+                )
+                let movementSinceOrigin = hypot(
+                    detection.center.x - state.originCenter.x,
+                    detection.center.y - state.originCenter.y
+                )
+                let crossedForward = prev < 0 && curr >= 0
+                let crossedReverse = prev > 0 && curr <= 0
+                let directional: Bool
+                switch calibration.crossingDirection {
+                case .forward: directional = crossedForward
+                case .reverse: directional = crossedReverse
+                case .either: directional = crossedForward || crossedReverse
+                }
+                // The car must have really moved during this continuous pass: a single
+                // isolated detection or sub-pixel jitter near the line never counts.
+                // Centroid quantisation can make one frame's step tiny, so total
+                // displacement since the pass began is accepted as well.
+                let moved = displacement >= minCrossingDisplacement
+                    || (state.observationCount >= 2 && movementSinceOrigin >= minCrossingDisplacement * 2)
+                if directional && moved {
+                    triggered = true
                 }
             }
 
+            if isContinuous {
+                state.observationCount = min(10_000, state.observationCount + 1)
+            } else {
+                state.observationCount = 1
+                state.originCenter = detection.center
+            }
             state.lastSignedDistance = geom.signedDistance
             state.lastSeenTimestamp = timestamp
+            state.lastCenter = detection.center
+
             if triggered {
+                state.originCenter = detection.center
                 state.lastCrossingTimestamp = timestamp
                 events.append(
                     CrossingEvent(

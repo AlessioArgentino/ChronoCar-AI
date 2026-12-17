@@ -20,6 +20,35 @@ public enum VisualCarMatcher {
         return try? NSKeyedArchiver.archivedData(withRootObject: observation, requiringSecureCoding: true)
     }
 
+    /// Extracts several FeaturePrint snapshots over the whole calibration rectangle
+    /// (exact, slightly expanded and slightly shrunk) so matching tolerates small
+    /// framing differences between calibration and live blob crops.
+    public static func extractFeaturePrintVariants(
+        from frame: PixelFrame,
+        normalizedRect: CGRect
+    ) -> [Data] {
+        let variants: [CGRect] = [
+            normalizedRect,
+            normalizedRect.insetBy(dx: -0.015, dy: -0.015),
+            normalizedRect.insetBy(dx: 0.015, dy: 0.015)
+        ]
+        var results: [Data] = []
+        for rect in variants {
+            guard rect.width >= 0.01, rect.height >= 0.01 else { continue }
+            let clamped = CGRect(
+                x: max(0, rect.minX),
+                y: max(0, rect.minY),
+                width: min(1.0 - max(0, rect.minX), rect.width),
+                height: min(1.0 - max(0, rect.minY), rect.height)
+            )
+            guard clamped.width >= 0.01, clamped.height >= 0.01 else { continue }
+            if let data = extractFeaturePrintData(from: frame, normalizedRect: clamped) {
+                results.append(data)
+            }
+        }
+        return results
+    }
+
     public static func computeObservation(for ciImage: CIImage) -> VNFeaturePrintObservation? {
         let request = VNGenerateImageFeaturePrintRequest()
         request.imageCropAndScaleOption = .scaleFill
@@ -37,30 +66,52 @@ public enum VisualCarMatcher {
     }
 
     /// Returns similarity in [0, 1] between a candidate observation and a car's stored reference samples.
+    /// FeaturePrint distances are normalised against the spread of the car's own reference snapshots
+    /// (variants extracted from the same calibration box), so the gate adapts to the imagery:
+    /// a slightly shifted live crop stays close to the references, while a different object with a
+    /// similar palette sits far outside the reference spread.
     public static func bestSimilarity(
         candidate: VNFeaturePrintObservation,
         referenceSamplesData: [Data]
     ) -> Double {
+        var refs: [VNFeaturePrintObservation] = []
+        refs.reserveCapacity(referenceSamplesData.count)
+        for data in referenceSamplesData {
+            if let ref = decodeObservation(from: data) {
+                refs.append(ref)
+            }
+        }
+        guard !refs.isEmpty else { return 0.0 }
+
         var minDistance = Float.greatestFiniteMagnitude
         var compared = false
-
-        for data in referenceSamplesData {
-            guard let ref = decodeObservation(from: data) else { continue }
+        for ref in refs {
             var dist: Float = 0
             do {
                 try candidate.computeDistance(&dist, to: ref)
-                if dist < minDistance {
-                    minDistance = dist
-                }
+                if dist < minDistance { minDistance = dist }
                 compared = true
             } catch {
                 continue
             }
         }
-
         guard compared else { return 0.0 }
-        // VNFeaturePrint distance: 0 = identical, ~4-10 = same car under shift/angle, ~18+ = different object
-        return max(0.0, min(1.0, exp(-Double(minDistance) * 0.11)))
+
+        var maxSpread: Float = 0
+        if refs.count > 1 {
+            for i in 0..<refs.count {
+                for j in (i + 1)..<refs.count {
+                    var dist: Float = 0
+                    if (try? refs[i].computeDistance(&dist, to: refs[j])) != nil {
+                        maxSpread = max(maxSpread, dist)
+                    }
+                }
+            }
+        }
+        // Small floor keeps the gate meaningful when only a single snapshot exists.
+        let scale = Double(max(0.5, maxSpread * 3.0))
+        let similarity = 1.0 - Double(minDistance) / scale
+        return max(0.0, min(1.0, similarity))
     }
 
     public static func croppedCIImage(from frame: PixelFrame, normalizedRect: CGRect, padding: Double = 0.0) -> CIImage? {

@@ -100,12 +100,13 @@ struct OnboardingWizard: View {
     }
 
     private func advance() {
-        if step == .finishLine {
-            viewModel.saveCalibration()
-        }
         if step == .cars {
             viewModel.eyedropperArmed = false
             armedCarIndex = nil
+            viewModel.setCalibrationHighlight(carNumber: nil)
+        }
+        if step == .finishLine || step == .cars {
+            viewModel.saveCalibration()
         }
         let all = Step.allCases
         if let i = all.firstIndex(of: step), i + 1 < all.count {
@@ -123,6 +124,8 @@ struct OnboardingWizard: View {
     private func complete() {
         viewModel.eyedropperArmed = false
         armedCarIndex = nil
+        viewModel.setCalibrationHighlight(carNumber: nil)
+        viewModel.saveCalibration()
         OnboardingStore.markCompleted()
         section = .live
     }
@@ -250,13 +253,31 @@ struct OnboardingWizard: View {
                 .frame(maxWidth: 640)
 
             if let armed = armedCarIndex, viewModel.roster.indices.contains(armed) {
-                Text("Ora clicca l'anteprima dove si vede la carrozzeria dell'auto #\(viewModel.roster[armed].carNumber) per campionarne il colore.")
+                Text("Trascina un riquadro (o clicca) nell'anteprima sulla carrozzeria dell'auto #\(viewModel.roster[armed].carNumber) per campionarne colore e aspetto. Puoi ripetere più volte.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                Text("Scegli un'auto e premi «Campiona colore», poi clicca l'anteprima per salvare il colore della sua carrozzeria.")
+                Text("Scegli un'auto e premi «Campiona colore», poi trascina un riquadro sulla sua carrozzeria nell'anteprima.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                Text("Sensibilità:")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Picker("Sensibilità", selection: $viewModel.calibration.sensitivity) {
+                    ForEach(CalibrationSensitivity.allCases) { level in
+                        Text(level.displayName).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 260)
+                Text(viewModel.calibration.sensitivity.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(2)
             }
 
             List {
@@ -279,6 +300,7 @@ struct OnboardingWizard: View {
                         Button(armedCarIndex == index ? "Campiona (arma)" : "Campiona colore") {
                             armedCarIndex = index
                             viewModel.eyedropperArmed = true
+                            viewModel.setCalibrationHighlight(carNumber: car.carNumber)
                         }
                         .disabled(!car.isEnabled)
                     }
@@ -292,6 +314,7 @@ struct OnboardingWizard: View {
                     Button("Disarma contagocce") {
                         viewModel.eyedropperArmed = false
                         armedCarIndex = nil
+                        viewModel.setCalibrationHighlight(carNumber: nil)
                     }
                 }
                 Spacer()

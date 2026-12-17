@@ -9,6 +9,7 @@ public struct ProcessedFrameOutput: Sendable {
 public struct FrameProcessor: Sendable {
     public private(set) var tracker = LineCrossingTracker()
     public var backgroundFrame: PixelFrame?
+    private var staticSuppressor = StaticObjectSuppressor()
 
     public init(backgroundFrame: PixelFrame? = nil) {
         self.backgroundFrame = backgroundFrame
@@ -16,6 +17,7 @@ public struct FrameProcessor: Sendable {
 
     public mutating func resetTracker() {
         tracker.reset()
+        staticSuppressor.reset()
     }
 
     public mutating func setBackgroundFrame(_ frame: PixelFrame?) {
@@ -36,7 +38,8 @@ public struct FrameProcessor: Sendable {
             cars: cars,
             calibration: calibration,
             technology: technology,
-            includeDebugMask: includeDebugMask
+            includeDebugMask: includeDebugMask,
+            highlightCarNumber: nil
         )
     }
 
@@ -46,10 +49,11 @@ public struct FrameProcessor: Sendable {
         cars: [CarProfile],
         calibration: CalibrationConfig,
         technology: RecognitionTechnology,
-        includeDebugMask: Bool = false
+        includeDebugMask: Bool = false,
+        highlightCarNumber: Int? = nil
     ) -> ProcessedFrameOutput {
         let start = CFAbsoluteTimeGetCurrent()
-        let analysis: FrameAnalysisResult
+        var analysis: FrameAnalysisResult
 
         switch technology {
         case .color:
@@ -59,7 +63,8 @@ public struct FrameProcessor: Sendable {
                 cars: cars,
                 calibration: calibration,
                 includeDebugMask: includeDebugMask,
-                backgroundFrame: backgroundFrame
+                backgroundFrame: backgroundFrame,
+                highlightCarNumber: highlightCarNumber
             )
         case .microQR:
             let detections = QRDetector.detect(in: frame, cars: cars, calibration: calibration)
@@ -71,6 +76,24 @@ public struct FrameProcessor: Sendable {
                 processingDurationMs: elapsedMs,
                 debugMaskImage: nil
             )
+        }
+
+        if technology == .color {
+            let filtered = staticSuppressor.filter(
+                detections: analysis.detections,
+                timestamp: timestamp,
+                holdSeconds: calibration.staticObjectSeconds
+            )
+            if filtered.count != analysis.detections.count {
+                analysis = FrameAnalysisResult(
+                    timestamp: analysis.timestamp,
+                    technology: analysis.technology,
+                    detections: filtered,
+                    processingDurationMs: analysis.processingDurationMs,
+                    debugMaskImage: analysis.debugMaskImage,
+                    backgroundSuppressedRatio: analysis.backgroundSuppressedRatio
+                )
+            }
         }
 
         let crossings = tracker.process(

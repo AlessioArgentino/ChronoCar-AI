@@ -1,0 +1,338 @@
+// Copyright 2026 Alessio Argentino
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+import CoreGraphics
+import Testing
+@testable import ChronoCarCore
+
+@Suite("Calibration & Detection Regressions")
+struct RegressionTests {
+    private typealias SceneRect = (rect: CGRect, color: RGBColor)
+
+    private func renderScene(
+        width: Int = 640,
+        height: Int = 360,
+        background: RGBColor = RGBColor(red: 0.16, green: 0.16, blue: 0.18),
+        brightness: Double = 1.0,
+        rects: [SceneRect] = []
+    ) -> CGImage {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(
+            red: min(1, background.red * brightness),
+            green: min(1, background.green * brightness),
+            blue: min(1, background.blue * brightness),
+            alpha: 1.0
+        )
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        for item in rects {
+            let pxRect = CGRect(
+                x: item.rect.minX * Double(width),
+                y: (1.0 - item.rect.maxY) * Double(height),
+                width: item.rect.width * Double(width),
+                height: item.rect.height * Double(height)
+            )
+            ctx.setFillColor(
+                red: min(1, item.color.red * brightness),
+                green: min(1, item.color.green * brightness),
+                blue: min(1, item.color.blue * brightness),
+                alpha: 1.0
+            )
+            ctx.fill(pxRect)
+        }
+        return ctx.makeImage()!
+    }
+
+    private func baseCalibration() -> CalibrationConfig {
+        CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.50, y: 0.15),
+            finishLineEnd: NormalizedPoint(x: 0.50, y: 0.85),
+            corridorHalfWidth: 0.10,
+            minBlobPixelCount: 25
+        )
+    }
+
+    @Test("Orange cone is never detected as the red car across all sensitivity presets, while warm-lit red car still matches")
+    func redCarVersusOrangeConeAndWarmLight() {
+        let redCar = CarProfile.defaultRoster()[0]
+        let cone = HSVColor(hue: 26, saturation: 0.95, value: 0.96)
+        let coneFrame = renderScene(rects: [
+            (rect: CGRect(x: 0.45, y: 0.43, width: 0.09, height: 0.09), color: cone.rgbComponents)
+        ])
+        let red = redCar.calibratedColor.rgbComponents
+        let warmRed = RGBColor(red: red.red * 0.95, green: red.green * 0.86, blue: red.blue * 0.70)
+        let warmCarFrame = renderScene(rects: [
+            (rect: CGRect(x: 0.44, y: 0.42, width: 0.10, height: 0.09), color: warmRed)
+        ])
+
+        var calibration = baseCalibration()
+        for sensitivity in CalibrationSensitivity.allCases {
+            calibration.sensitivity = sensitivity
+            let coneResult = ColorDetector.detect(in: coneFrame, cars: [redCar], calibration: calibration)
+            #expect(coneResult.detections.isEmpty, "cone must not match red car with \(sensitivity.displayName)")
+
+            let warmResult = ColorDetector.detect(in: warmCarFrame, cars: [redCar], calibration: calibration)
+            #expect(warmResult.detections.count == 1, "warm-lit red car must match with \(sensitivity.displayName)")
+            #expect(warmResult.detections.first?.carNumber == 1)
+        }
+    }
+
+    @Test("Luminance/shadow scaling preserves car identity for chromatic paints")
+    func shadowedCarStillMatches() {
+        let redCar = CarProfile.defaultRoster()[0]
+        let orangeCar = CarProfile.defaultRoster()[4]
+        let redRGB = redCar.calibratedColor.rgbComponents
+        // Shadowed red car: same chromaticity, ~55% brightness.
+        let shadowed = renderScene(
+            background: RGBColor(red: 0.08, green: 0.08, blue: 0.09),
+            rects: [(rect: CGRect(x: 0.44, y: 0.42, width: 0.10, height: 0.09), color: RGBColor(red: redRGB.red * 0.55, green: redRGB.green * 0.55, blue: redRGB.blue * 0.55))]
+        )
+        let calibration = baseCalibration()
+        let result = ColorDetector.detect(in: shadowed, cars: [redCar, orangeCar], calibration: calibration)
+        #expect(result.detections.count == 1)
+        #expect(result.detections.first?.carNumber == 1)
+    }
+
+    @Test("Static car-coloured object is suppressed after hold time and never counts a lap")
+    func staticConeSuppressedAndNeverLaps() {
+        let redCar = CarProfile.defaultRoster()[0]
+        let red = redCar.calibratedColor.rgbComponents
+        let staticFrame = renderScene(rects: [
+            (rect: CGRect(x: 0.47, y: 0.43, width: 0.06, height: 0.08), color: red)
+        ])
+        var calibration = baseCalibration()
+        calibration.staticObjectSeconds = 0.5
+        var processor = FrameProcessor()
+        var earlyDetections = 0
+        var lateDetections = 0
+        var crossings = 0
+        var step = 0
+        while step <= 100 {
+            let t = Double(step) / 60.0
+            let output = processor.process(
+                frame: PixelFrame(cgImage: staticFrame),
+                timestamp: t,
+                cars: [redCar],
+                calibration: calibration,
+                technology: .color
+            )
+            crossings += output.crossings.count
+            if t < 0.25 { earlyDetections += output.analysis.detections.count }
+            if t > 0.75 { lateDetections += output.analysis.detections.count }
+            step += 1
+        }
+        #expect(earlyDetections > 0, "the object must first be visible so the test is meaningful")
+        #expect(lateDetections == 0, "a parked object must be suppressed after the hold time")
+        #expect(crossings == 0, "a static object must never trigger a lap")
+    }
+
+    @Test("Background reference suppresses painted track patches even under exposure shift")
+    func backgroundReferenceSuppressesPaintedPatchesUnderExposureShift() {
+        let redCar = CarProfile.defaultRoster()[0]
+        let blueCar = CarProfile.defaultRoster()[1]
+        let kerb = redCar.calibratedColor.rgbComponents
+        let blue = blueCar.calibratedColor.rgbComponents
+
+        let emptyScene = renderScene(rects: [
+            (rect: CGRect(x: 0.445, y: 0.46, width: 0.055, height: 0.08), color: kerb)
+        ])
+        let background = PixelFrame(cgImage: emptyScene)
+
+        // Same empty track + a real blue car, all brighter by ~18%.
+        let shiftedFrame = renderScene(brightness: 1.18, rects: [
+            (rect: CGRect(x: 0.445, y: 0.46, width: 0.055, height: 0.08), color: kerb),
+            (rect: CGRect(x: 0.54, y: 0.42, width: 0.09, height: 0.09), color: blue)
+        ])
+        let calibration = baseCalibration()
+
+        let withoutBackground = ColorDetector.detect(
+            in: shiftedFrame,
+            cars: [redCar, blueCar],
+            calibration: calibration
+        )
+        #expect(Set(withoutBackground.detections.map(\.carNumber)) == Set([1, 2]))
+
+        let withBackground = ColorDetector.detect(
+            in: PixelFrame(cgImage: shiftedFrame),
+            timestamp: 1.0,
+            cars: [redCar, blueCar],
+            calibration: calibration,
+            includeDebugMask: true,
+            backgroundFrame: background
+        )
+        #expect(Set(withBackground.detections.map(\.carNumber)) == Set([2]))
+        #expect((withBackground.backgroundSuppressedRatio ?? 0) > 0.05)
+        #expect(withBackground.debugMaskImage != nil)
+    }
+
+    @Test("Median frame from a burst removes moving cars and persistence round-trips the background")
+    func medianBackgroundBurstAndPersistence() throws {
+        let red = CarProfile.defaultRoster()[0].calibratedColor.rgbComponents
+        let frames = (0..<5).map { i -> PixelFrame in
+            let x = 0.12 + Double(i) * 0.12
+            let image = renderScene(rects: [
+                (rect: CGRect(x: x, y: 0.35, width: 0.06, height: 0.30), color: red)
+            ])
+            return PixelFrame(cgImage: image)
+        }
+        let median = try #require(PixelFrame.medianFrame(from: frames))
+        let bytes = try #require(median.rgbaBytes())
+        // Center of the first car position is only covered in 1 of 5 frames.
+        let px = Int(0.15 * Double(median.width))
+        let py = Int(0.50 * Double(median.height))
+        let off = (py * median.width + px) * 4
+        #expect(Int(bytes[off]) < 100, "median must keep the grey background, not the transient red car")
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ChronoCarBackgroundTests-\(UUID().uuidString)")
+        let store = ProfileStore(directoryURL: dir)
+        #expect(store.loadBackground() == nil)
+
+        let stored = try #require(StoredBackgroundReference(
+            frame: PixelFrame(cgImage: renderScene()),
+            maxDimension: 320,
+            cameraID: "simulator"
+        ))
+        #expect(stored.width <= 320 && stored.height <= 320)
+        #expect(stored.originalWidth == 640 && stored.originalHeight == 360)
+        #expect(stored.pixelFrame?.width == stored.width)
+        #expect(stored.pixelFrame?.height == stored.height)
+
+        try store.saveBackground(stored)
+        #expect(store.loadBackground() == stored)
+
+        store.clearBackground()
+        #expect(store.loadBackground() == nil)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    @Test("Achromatic cars (white, silver, black) are matched only by their own brightness")
+    func achromaticCarsDistinguished() {
+        let white = CarProfile(
+            carNumber: 1, name: "Bianca",
+            calibratedColor: HSVColor(red: 0.92, green: 0.92, blue: 0.92),
+            qrPayload: "C1", isEnabled: true
+        )
+        let silver = CarProfile(
+            carNumber: 2, name: "Argento",
+            calibratedColor: HSVColor(red: 0.62, green: 0.63, blue: 0.65),
+            qrPayload: "C2", isEnabled: true
+        )
+        let black = CarProfile(
+            carNumber: 3, name: "Nera",
+            calibratedColor: HSVColor(red: 0.06, green: 0.06, blue: 0.07),
+            qrPayload: "C3", isEnabled: true
+        )
+        let roster = [white, silver, black]
+        let calibration = baseCalibration()
+
+        let cases: [(RGBColor, Int)] = [
+            (RGBColor(red: 0.92, green: 0.92, blue: 0.92), 1),
+            (RGBColor(red: 0.62, green: 0.63, blue: 0.65), 2),
+            (RGBColor(red: 0.06, green: 0.06, blue: 0.07), 3)
+        ]
+        for (rgb, expected) in cases {
+            let frame = renderScene(rects: [
+                (rect: CGRect(x: 0.44, y: 0.42, width: 0.09, height: 0.09), color: rgb)
+            ])
+            let result = ColorDetector.detect(in: frame, cars: roster, calibration: calibration)
+            #expect(result.detections.count == 1)
+            #expect(result.detections.first?.carNumber == expected)
+        }
+    }
+
+    @Test("Visual ML veto rejects a colour lookalike that would otherwise be detected")
+    func visualMLRejectsLookalike() throws {
+        let green = HSVColor(hue: 120, saturation: 0.88, value: 0.85)
+        let yellow = HSVColor(hue: 50, saturation: 0.94, value: 0.95)
+        let referenceFrame = renderScene(rects: [
+            (rect: CGRect(x: 0.46, y: 0.46, width: 0.08, height: 0.08), color: green.rgbComponents),
+            (rect: CGRect(x: 0.485, y: 0.46, width: 0.03, height: 0.08), color: yellow.rgbComponents)
+        ])
+        let calibrationRect = CGRect(x: 0.44, y: 0.44, width: 0.12, height: 0.12)
+        let sample = try #require(ColorDetector.sampleCalibration(
+            from: PixelFrame(cgImage: referenceFrame),
+            normalizedRect: calibrationRect
+        ))
+        let fingerprint = try #require(sample.sample.featurePrintData)
+
+        let patternedCar = CarProfile(
+            carNumber: 1,
+            name: "Bicolore",
+            calibratedColor: sample.sample.primaryColor,
+            secondaryColor: sample.sample.secondaryColor,
+            appearanceSamplesData: [fingerprint],
+            qrPayload: "C1",
+            isEnabled: true
+        )
+
+        // Colour lookalike: same green/yellow palette but a very different shape/pattern.
+        let lookalikeFrame = renderScene(rects: [
+            (rect: CGRect(x: 0.20, y: 0.47, width: 0.60, height: 0.06), color: green.rgbComponents),
+            (rect: CGRect(x: 0.30, y: 0.40, width: 0.04, height: 0.20), color: yellow.rgbComponents),
+            (rect: CGRect(x: 0.66, y: 0.40, width: 0.04, height: 0.20), color: yellow.rgbComponents)
+        ])
+
+        var calibration = baseCalibration()
+        calibration.useBackgroundSubtraction = false
+        calibration.useVisualMLMatching = false
+        let colorOnly = ColorDetector.detect(in: lookalikeFrame, cars: [patternedCar], calibration: calibration)
+        #expect(colorOnly.detections.count == 1, "without visual matching the colour lookalike is detected")
+
+        calibration.useVisualMLMatching = true
+        let withVisual = ColorDetector.detect(in: lookalikeFrame, cars: [patternedCar], calibration: calibration)
+        #expect(withVisual.detections.isEmpty, "visual matching must veto the lookalike")
+    }
+
+    @Test("Legacy persisted JSON without new fields migrates with safe defaults")
+    func legacyJSONMigration() throws {
+        let legacyCalibration = """
+        {"finishLineStart":{"x":0.5,"y":0.2},"finishLineEnd":{"x":0.5,"y":0.8},"corridorHalfWidth":0.06,"crossingDirection":"forward","minLapIntervalSeconds":2.5,"hueTolerance":14,"saturationTolerance":0.36,"valueTolerance":0.44,"minBlobPixelCount":35,"useBackgroundSubtraction":true,"backgroundSensitivity":0.16,"useVisualMLMatching":true,"mlSimilarityWeight":0.5,"minMatchConfidence":0.35,"qrUpscaleFactor":2.5,"qrRequireFinishCorridor":true}
+        """
+        let calibration = try JSONDecoder().decode(CalibrationConfig.self, from: Data(legacyCalibration.utf8))
+        #expect(abs(calibration.finishLineStart.y - 0.2) < 1e-9)
+        #expect(calibration.sensitivity == .balanced)
+        #expect(calibration.excludedColors.isEmpty)
+        #expect(abs(calibration.minBlobCoverage - 0.45) < 1e-9)
+        #expect(abs(calibration.staticObjectSeconds - 1.0) < 1e-9)
+
+        let legacyCar = """
+        {"id":"00000000-0000-0000-0000-000000000001","carNumber":1,"name":"Legacy","calibratedColor":{"hue":4,"saturation":0.9,"value":0.9},"qrPayload":"C1"}
+        """
+        let car = try JSONDecoder().decode(CarProfile.self, from: Data(legacyCar.utf8))
+        #expect(car.driverName == "")
+        #expect(car.isEnabled)
+        #expect(car.colorProfile == nil)
+        #expect(car.appearanceSamplesData.isEmpty)
+    }
+
+    @Test("CarColorProfile merges passes and exposes a robust median colour with tight spread")
+    func colorProfileMergesSamples() {
+        var profile = CarColorProfile(
+            primarySamples: [
+                HSVColor(hue: 2, saturation: 0.90, value: 0.90),
+                HSVColor(hue: 6, saturation: 0.92, value: 0.88)
+            ],
+            passes: 1
+        )
+        let before = profile.primarySamples.count
+        profile.merge(CarColorProfile(
+            primarySamples: [HSVColor(hue: 4, saturation: 0.91, value: 0.90)],
+            passes: 1
+        ))
+        #expect(profile.primarySamples.count == before + 1)
+        #expect(profile.passes == 2)
+        #expect(profile.spreadLab < 8)
+        let median = profile.primaryColor!
+        #expect(median.hueDistance(to: HSVColor(hue: 4, saturation: 0.91, value: 0.90)) < 6)
+    }
+}
