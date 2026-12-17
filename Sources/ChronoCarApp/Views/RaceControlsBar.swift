@@ -45,26 +45,44 @@ struct RaceControlsBar: View {
                 Spacer()
 
                 HStack(spacing: 6) {
+                    SessionStateBadge(status: viewModel.snapshot.status)
+
                     Button {
                         viewModel.startRace()
                     } label: {
-                        Label("Avvia", systemImage: "play.fill")
+                        Label(startLabel, systemImage: "play.fill")
                     }
                     .keyboardShortcut("s", modifiers: .command)
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
+                    .help("Avvia o riavvia la sessione di timing")
 
-                    if viewModel.snapshot.status == .paused {
-                        Button("Riprendi") { viewModel.resumeRace() }
-                            .buttonStyle(.borderedProminent)
-                    } else {
-                        Button("Pausa") { viewModel.pauseRace() }
-                            .disabled(viewModel.snapshot.status != .running)
+                    Button {
+                        if viewModel.snapshot.status == .paused {
+                            viewModel.resumeRace()
+                        } else {
+                            viewModel.pauseRace()
+                        }
+                    } label: {
+                        Label(pauseLabel, systemImage: pauseImage)
                     }
+                    .disabled(!pauseEnabled)
+                    .help(pauseHelp)
 
-                    Button("Termina") { viewModel.finishRace() }
-                        .disabled(viewModel.snapshot.status == .idle || viewModel.snapshot.status == .finished)
-                    Button("Azzera") { viewModel.resetRace() }
+                    Button {
+                        viewModel.finishRace()
+                    } label: {
+                        Label("Termina", systemImage: "stop.fill")
+                    }
+                    .disabled(!finishEnabled)
+                    .help("Chiude la sessione e consolida i tempi registrati")
+
+                    Button {
+                        viewModel.resetRace()
+                    } label: {
+                        Label("Azzera", systemImage: "arrow.clockwise")
+                    }
+                    .help("Azzera tutti i tempi e riporta la sessione a PRONTO")
                 }
             }
 
@@ -146,6 +164,59 @@ struct RaceControlsBar: View {
         let mins = Int(sec) / 60
         let rem = sec - Double(mins * 60)
         return String(format: "%02d:%04.1f", mins, rem)
+    }
+
+    private var startLabel: String {
+        viewModel.snapshot.status.isActive ? "Riavvia" : "Avvia"
+    }
+
+    private var pauseEnabled: Bool {
+        let status = viewModel.snapshot.status
+        return status == .running || status == .paused || status.isCountdown
+    }
+
+    private var pauseLabel: String {
+        viewModel.snapshot.status == .paused ? "Riprendi" : "Pausa"
+    }
+
+    private var pauseImage: String {
+        viewModel.snapshot.status == .paused ? "play.fill" : "pause.fill"
+    }
+
+    private var pauseHelp: String {
+        viewModel.snapshot.status == .paused
+            ? "Riprende la sessione da dove era in pausa"
+            : "Mette in pausa la sessione (anche durante il countdown)"
+    }
+
+    private var finishEnabled: Bool {
+        viewModel.snapshot.status.isActive
+    }
+}
+
+/// Coloured badge that always shows the current session state in Italian.
+private struct SessionStateBadge: View {
+    let status: RaceSessionStatus
+
+    private var color: Color {
+        switch status {
+        case .idle: return .secondary
+        case .countdown: return .orange
+        case .running: return .green
+        case .paused: return .yellow
+        case .finished: return .purple
+        }
+    }
+
+    var body: some View {
+        Text(status.displayName)
+            .font(.system(size: 11, weight: .bold, design: .monospaced))
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(color.opacity(0.15), in: Capsule())
+            .overlay(Capsule().stroke(color.opacity(0.5), lineWidth: 1))
+            .accessibilityLabel("Stato sessione: \(status.displayName)")
     }
 }
 

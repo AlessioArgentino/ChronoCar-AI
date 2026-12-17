@@ -21,6 +21,9 @@ public final class RaceEngine: @unchecked Sendable {
     private var runningStartTime: Double = 0
     private var pausedAtTime: Double?
     private var accumulatedPausedSeconds: Double = 0
+    /// Status to restore when resuming: pausing is allowed during the countdown as
+    /// well, so the pre-pause state (countdown or running) must be remembered.
+    private var statusBeforePause: RaceSessionStatus?
     private var latestTime: Double = 0
     private var allLaps: [LapRecord] = []
     private var overallBestLap: LapRecord?
@@ -74,6 +77,7 @@ public final class RaceEngine: @unchecked Sendable {
         checkeredFlagDropped = false
         pausedAtTime = nil
         accumulatedPausedSeconds = 0
+        statusBeforePause = nil
         sessionStartTime = timestamp
         latestTime = timestamp
 
@@ -89,7 +93,11 @@ public final class RaceEngine: @unchecked Sendable {
     public func pauseSession(at timestamp: Double) {
         lock.lock()
         defer { lock.unlock() }
-        guard status == .running else { return }
+        // Pausing is valid while the session is live: running, or during the
+        // five-light countdown. The pre-pause state is remembered so resume
+        // restores exactly what was interrupted.
+        guard status == .running || status.isCountdown else { return }
+        statusBeforePause = status
         pausedAtTime = timestamp
         status = .paused
     }
@@ -100,7 +108,8 @@ public final class RaceEngine: @unchecked Sendable {
         guard status == .paused, let pausedAt = pausedAtTime else { return }
         accumulatedPausedSeconds += max(0, timestamp - pausedAt)
         pausedAtTime = nil
-        status = .running
+        status = statusBeforePause ?? .running
+        statusBeforePause = nil
         latestTime = timestamp
     }
 
@@ -121,6 +130,7 @@ public final class RaceEngine: @unchecked Sendable {
         checkeredFlagDropped = false
         pausedAtTime = nil
         accumulatedPausedSeconds = 0
+        statusBeforePause = nil
         status = .idle
         sessionStartTime = 0
         runningStartTime = 0
@@ -134,7 +144,9 @@ public final class RaceEngine: @unchecked Sendable {
 
         switch status {
         case .countdown:
-            let dt = currentTime - sessionStartTime
+            // Subtract paused seconds so a pause taken during the countdown
+            // freezes the lights and resumes where it left off.
+            let dt = currentTime - sessionStartTime - accumulatedPausedSeconds
             if dt >= 5.0 {
                 status = .running
             } else {

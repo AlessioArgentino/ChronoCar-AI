@@ -498,22 +498,43 @@ final class RaceViewModel: ObservableObject {
         }
         engine.startSession(at: currentTimestamp())
         sound.enabled = config.audioCuesEnabled
-        statusMessage = "Sessione avviata — \(config.mode.displayName)."
+        let status = engine.snapshot.status
+        switch status {
+        case .countdown:
+            statusMessage = "Avvio \(config.mode.displayName) — countdown 5 luci."
+        default:
+            statusMessage = "Sessione avviata — \(config.mode.displayName)."
+        }
     }
 
     func pauseRace() {
         engine.pauseSession(at: currentTimestamp())
-        statusMessage = "Sessione in pausa."
+        if engine.snapshot.status == .paused {
+            statusMessage = "Sessione in pausa."
+        } else {
+            statusMessage = "Pausa non disponibile: avvia prima la sessione."
+        }
     }
 
     func resumeRace() {
         engine.resumeSession(at: currentTimestamp())
-        statusMessage = "Sessione ripresa."
+        let status = engine.snapshot.status
+        if status == .paused {
+            statusMessage = "Ripresa non riuscita: la sessione non era in pausa."
+        } else if status.isCountdown {
+            statusMessage = "Sessione ripresa — countdown in corso."
+        } else {
+            statusMessage = "Sessione ripresa."
+        }
     }
 
     func finishRace() {
         engine.forceFinish(at: currentTimestamp())
-        statusMessage = "Sessione terminata."
+        if engine.snapshot.status == .finished {
+            statusMessage = "Sessione terminata."
+        } else {
+            statusMessage = "Terminazione non disponibile in questo stato."
+        }
     }
 
     func resetRace() {
@@ -525,7 +546,7 @@ final class RaceViewModel: ObservableObject {
         lastCountdownLights = 0
         lastStatus = .idle
         countdownLights = 0
-        statusMessage = "Sessione azzerata."
+        statusMessage = "Sessione azzerata — pronta a riavviare."
     }
 
     func setTechnology(_ technology: RecognitionTechnology) {

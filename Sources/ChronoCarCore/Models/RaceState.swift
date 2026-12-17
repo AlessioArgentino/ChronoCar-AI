@@ -84,6 +84,32 @@ public enum RaceSessionStatus: Codable, Equatable, Sendable {
     case running
     case paused
     case finished
+
+    /// True while the five-light countdown is active (before the green flag).
+    public var isCountdown: Bool {
+        if case .countdown = self { return true }
+        return false
+    }
+
+    /// True when a session exists and can be paused or terminated: running,
+    /// counting down, or currently paused.
+    public var isActive: Bool {
+        switch self {
+        case .running, .paused, .countdown: return true
+        case .idle, .finished: return false
+        }
+    }
+
+    /// Italian label shown in the session-state badge.
+    public var displayName: String {
+        switch self {
+        case .idle: return "PRONTO"
+        case .countdown: return "COUNTDOWN"
+        case .running: return "IN GARA"
+        case .paused: return "IN PAUSA"
+        case .finished: return "TERMINATA"
+        }
+    }
 }
 
 public struct RaceSnapshot: Codable, Equatable, Sendable {
