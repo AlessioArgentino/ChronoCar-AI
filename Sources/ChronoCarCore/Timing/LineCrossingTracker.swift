@@ -30,16 +30,27 @@ public struct LineCrossingTracker: Sendable {
         var observationCount: Int
         var lastCenter: NormalizedPoint
         var originCenter: NormalizedPoint
+        var originSignedDistance: Double
+        /// Set when the car leaves the tracking zone (observation gap) after a crossing
+        /// and is seen again. That proves it travelled a full lap and came back, so the
+        /// lap-interval cooldown must NOT block the next crossing (fast cars).
+        var awaySinceLastCross: Bool
     }
 
     private var states: [UUID: TrackedCarState] = [:]
 
     /// Maximum gap between observations that can still be considered the same
     /// continuous pass across the line.
-    private let maxObservationGap: Double = 1.2
+    private let maxObservationGap: Double = 0.75
     /// Minimum displacement between two observations to accept a sign change;
-    /// rejects sub-pixel centroid jitter from static objects (cones, signs...).
-    private let minCrossingDisplacement: Double = 0.004
+    /// rejects sub-pixel centroid jitter from static objects (cones, signs...)
+    /// while still accepting fast passes that the corridor only catches in 2 frames.
+    private let minCrossingDisplacement: Double = 0.006
+    /// Displacement (normalized units) that proves a car travelled away and came back
+    /// on the opposite side of the line: a genuine new lap. Ordinary per-frame motion
+    /// near the line is far below this, so jitter and single-frame crossings never
+    /// qualify, while a completed lap (which spans the whole track) always does.
+    private let awayJumpThreshold: Double = 0.20
 
     public init() {}
 
@@ -69,31 +80,57 @@ public struct LineCrossingTracker: Sendable {
                 lastCrossingTimestamp: nil,
                 observationCount: 0,
                 lastCenter: detection.center,
-                originCenter: detection.center
+                originCenter: detection.center,
+                originSignedDistance: geom.signedDistance,
+                awaySinceLastCross: false
             )
 
             let gap = timestamp - state.lastSeenTimestamp
             let isContinuous = gap >= 0 && gap <= maxObservationGap && state.observationCount > 0
 
+            let currSD = geom.signedDistance
+            let prevSD = state.lastSignedDistance
+            let stepDisplacement = hypot(
+                detection.center.x - state.lastCenter.x,
+                detection.center.y - state.lastCenter.y
+            )
+
+            // A genuine new lap: after a crossing the car was last seen on one side of the
+            // line, and it is now seen on the OPPOSITE side after being away (an observation
+            // gap or a large positional jump). That proves it travelled a full lap and came
+            // back, so the lap-interval cooldown must NOT block the next crossing. This is
+            // what lets very fast cars register every lap instead of every other. Keying off
+            // the side change (not just the gap) keeps this robust when the zone-exit gap
+            // lands exactly on maxObservationGap.
+            let sideFlipped = (currSD < 0 && prevSD > 0) || (currSD > 0 && prevSD < 0)
+            let hasPriorCross = state.lastCrossingTimestamp != nil
+            let wentAway = !isContinuous || stepDisplacement >= awayJumpThreshold
+            let reenteredAfterLap = hasPriorCross && sideFlipped && wentAway
+
             let cooldownOK: Bool
-            if let lastCross = state.lastCrossingTimestamp {
-                cooldownOK = (timestamp - lastCross) >= calibration.minLapIntervalSeconds
+            if reenteredAfterLap {
+                cooldownOK = true
+            } else if let lastCross = state.lastCrossingTimestamp {
+                if state.awaySinceLastCross {
+                    // The car left the tracking zone and came back: a genuine new lap,
+                    // even if it happens sooner than the configured lap interval.
+                    cooldownOK = true
+                } else {
+                    cooldownOK = (timestamp - lastCross) >= calibration.minLapIntervalSeconds
+                }
             } else {
                 cooldownOK = true
             }
 
             var triggered = false
-            if cooldownOK && isContinuous && state.observationCount >= 1 {
-                let prev = state.lastSignedDistance
-                let curr = geom.signedDistance
-                let displacement = hypot(
-                    detection.center.x - state.lastCenter.x,
-                    detection.center.y - state.lastCenter.y
-                )
+            if cooldownOK && isContinuous && state.observationCount >= 1 && !reenteredAfterLap {
+                let prev = prevSD
+                let curr = currSD
                 let movementSinceOrigin = hypot(
                     detection.center.x - state.originCenter.x,
                     detection.center.y - state.originCenter.y
                 )
+                let signedTravelSinceOrigin = abs(currSD - state.originSignedDistance)
                 let crossedForward = prev < 0 && curr >= 0
                 let crossedReverse = prev > 0 && curr <= 0
                 let directional: Bool
@@ -106,26 +143,44 @@ public struct LineCrossingTracker: Sendable {
                 // isolated detection or sub-pixel jitter near the line never counts.
                 // Centroid quantisation can make one frame's step tiny, so total
                 // displacement since the pass began is accepted as well.
-                let moved = displacement >= minCrossingDisplacement
-                    || (state.observationCount >= 2 && movementSinceOrigin >= minCrossingDisplacement * 2)
+                let moved = stepDisplacement >= minCrossingDisplacement
+                    || (state.observationCount >= 2
+                        && (movementSinceOrigin >= minCrossingDisplacement * 2
+                            || signedTravelSinceOrigin >= minCrossingDisplacement * 2))
                 if directional && moved {
                     triggered = true
                 }
             }
 
-            if isContinuous {
-                state.observationCount = min(10_000, state.observationCount + 1)
-            } else {
+            if reenteredAfterLap {
+                // The re-entry frame is NOT a crossing (the car is still approaching the
+                // line). Reset the measurement baseline so the NEXT crossing is measured
+                // from this re-entry point, and let it bypass the cooldown.
+                state.awaySinceLastCross = true
                 state.observationCount = 1
                 state.originCenter = detection.center
+                state.originSignedDistance = currSD
+            } else if isContinuous {
+                state.observationCount = min(10_000, state.observationCount + 1)
+            } else {
+                if state.lastCrossingTimestamp != nil {
+                    // Gap since the previous crossing: the car was away (a full lap or a
+                    // long occlusion). Remember it so the cooldown can be bypassed.
+                    state.awaySinceLastCross = true
+                }
+                state.observationCount = 1
+                state.originCenter = detection.center
+                state.originSignedDistance = currSD
             }
-            state.lastSignedDistance = geom.signedDistance
+            state.lastSignedDistance = currSD
             state.lastSeenTimestamp = timestamp
             state.lastCenter = detection.center
 
             if triggered {
                 state.originCenter = detection.center
+                state.originSignedDistance = geom.signedDistance
                 state.lastCrossingTimestamp = timestamp
+                state.awaySinceLastCross = false
                 events.append(
                     CrossingEvent(
                         carId: detection.carId,

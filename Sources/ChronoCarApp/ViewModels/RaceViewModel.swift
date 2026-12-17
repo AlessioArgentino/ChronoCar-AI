@@ -140,7 +140,9 @@ final class RaceViewModel: ObservableObject {
             let timestamp = CACurrentMediaTime() - self.clockOrigin
             let frame = PixelFrame(pixelBuffer: buffer)
             self.processQueue.async {
-                self.processFrame(frame, timestamp: timestamp)
+                autoreleasepool {
+                    self.processFrame(frame, timestamp: timestamp)
+                }
                 self.frameLock.lock()
                 self.isProcessingFrame = false
                 self.frameLock.unlock()
@@ -266,73 +268,84 @@ final class RaceViewModel: ObservableObject {
 
     // MARK: - Frame processing (always on processQueue)
 
+    private static let previewInterval: CFTimeInterval = 1.0 / 20.0
+    private static let previewMaxDimension = 960
+
     private func processFrame(_ frame: PixelFrame, timestamp: Double) {
-        // Collect a 5-frame burst spaced over time for the background reference median.
-        if backgroundCaptureActive {
-            if backgroundCaptureFrames.isEmpty || (timestamp - backgroundCaptureLastTimestamp) >= backgroundCaptureInterval {
-                backgroundCaptureFrames.append(frame)
-                backgroundCaptureLastTimestamp = timestamp
-                if backgroundCaptureFrames.count >= backgroundCaptureFrameCount {
-                    finishBackgroundCapture()
-                } else {
-                    let count = backgroundCaptureFrames.count
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.isCapturingBackground else { return }
-                        self.statusMessage = "Cattura sfondo in corso… \(count)/\(self.backgroundCaptureFrameCount)"
+        autoreleasepool {
+            // Collect a 5-frame burst spaced over time for the background reference median.
+            // Frames are downscaled to the persisted background resolution first so the
+            // one-off median stays fast and memory friendly.
+            if backgroundCaptureActive {
+                if backgroundCaptureFrames.isEmpty || (timestamp - backgroundCaptureLastTimestamp) >= backgroundCaptureInterval {
+                    let captured = frame.downscaled(maxDimension: 320) ?? frame
+                    backgroundCaptureFrames.append(captured)
+                    backgroundCaptureLastTimestamp = timestamp
+                    if backgroundCaptureFrames.count >= backgroundCaptureFrameCount {
+                        finishBackgroundCapture()
+                    } else {
+                        let count = backgroundCaptureFrames.count
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.isCapturingBackground else { return }
+                            self.statusMessage = "Cattura sfondo in corso… \(count)/\(self.backgroundCaptureFrameCount)"
+                        }
                     }
                 }
             }
-        }
 
-        let currentRoster = roster
-        let currentCal = calibration
-        let currentTech = config.recognitionTechnology
-        let highlight = showCalibrationPreview ? calibrationHighlightCarNumber : nil
-        let wantMask = showDebugMask || showBackgroundDifference || highlight != nil
+            let currentRoster = roster
+            let currentCal = calibration
+            let currentTech = config.recognitionTechnology
+            let highlight = showCalibrationPreview ? calibrationHighlightCarNumber : nil
+            let wantMask = showDebugMask || showBackgroundDifference || highlight != nil
 
-        let output = processor.process(
-            frame: frame,
-            timestamp: timestamp,
-            cars: currentRoster,
-            calibration: currentCal,
-            technology: currentTech,
-            includeDebugMask: wantMask,
-            highlightCarNumber: highlight
-        )
-        for crossing in output.crossings {
-            engine.recordCrossing(carId: crossing.carId, at: crossing.timestamp)
-        }
-        engine.tick(currentTime: timestamp)
+            let output = processor.process(
+                frame: frame,
+                timestamp: timestamp,
+                cars: currentRoster,
+                calibration: currentCal,
+                technology: currentTech,
+                includeDebugMask: wantMask,
+                highlightCarNumber: highlight
+            )
+            for crossing in output.crossings {
+                engine.recordCrossing(carId: crossing.carId, at: crossing.timestamp)
+            }
+            engine.tick(currentTime: timestamp)
 
-        let snapshot = engine.snapshot
-        let detections = output.analysis.detections
-        let latencyMs = output.analysis.processingDurationMs
-        let suppressedPercent = output.analysis.backgroundSuppressedRatio.map { $0 * 100.0 }
-
-        let now = CACurrentMediaTime()
-        let shouldUpdatePreview = (now - lastPreviewDispatchTime) >= (1.0 / 30.0)
-        var cgImage: CGImage? = nil
-        var maskImage: CGImage? = nil
-        var crops: [UUID: NSImage] = [:]
-
-        if shouldUpdatePreview {
+            let now = CACurrentMediaTime()
+            guard (now - lastPreviewDispatchTime) >= Self.previewInterval else { return }
             lastPreviewDispatchTime = now
+
+            let snapshot = engine.snapshot
+            let detections = output.analysis.detections
+            let latencyMs = output.analysis.processingDurationMs
+            let suppressedPercent = output.analysis.backgroundSuppressedRatio.map { $0 * 100.0 }
+
+            var fullCGImage: CGImage? = nil
             if let frameImage = frame.cgImage {
-                cgImage = frameImage
+                fullCGImage = frameImage
             } else if let pixelBuffer = frame.pixelBuffer {
                 var vtImage: CGImage?
                 VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &vtImage)
                 if let vtImage {
-                    cgImage = vtImage
+                    fullCGImage = vtImage
                 } else if let ciImage = frame.makeCIImage() {
-                    cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent)
+                    fullCGImage = ciContext.createCGImage(ciImage, from: ciImage.extent)
                 }
             }
-            maskImage = output.analysis.debugMaskImage
-            if let cgImage {
-                latestSampleCGImage = cgImage
-                let w = CGFloat(cgImage.width)
-                let h = CGFloat(cgImage.height)
+            if let fullCGImage {
+                latestSampleCGImage = fullCGImage
+            }
+            let previewCGImage = fullCGImage.flatMap {
+                Self.makePreviewCGImage(from: $0, maxDimension: Self.previewMaxDimension)
+            }
+            let maskImage = output.analysis.debugMaskImage
+
+            var crops: [UUID: NSImage] = [:]
+            if let cropSource = previewCGImage ?? fullCGImage, !detections.isEmpty {
+                let w = CGFloat(cropSource.width)
+                let h = CGFloat(cropSource.height)
                 for det in detections {
                     let box = det.boundingBox.insetBy(dx: -0.012, dy: -0.012)
                     let px = CGRect(
@@ -341,30 +354,65 @@ final class RaceViewModel: ObservableObject {
                         width: max(1, min(w, box.maxX * w) - max(0, box.minX * w)),
                         height: max(1, min(h, box.maxY * h) - max(0, box.minY * h))
                     ).integral
-                    if let cropped = cgImage.cropping(to: px) {
+                    if let cropped = cropSource.cropping(to: px) {
                         crops[det.id] = NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
                     }
                 }
             }
-        }
 
-        DispatchQueue.main.async {
-            self.snapshot = snapshot
-            self.latestDetections = detections
-            self.processingLatencyMs = latencyMs
-            self.backgroundSuppressedPercent = suppressedPercent
-            if let cgImage {
-                self.lastCGImage = cgImage
-                self.lastFrameImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            }
-            if shouldUpdatePreview {
-                self.debugMaskImage = maskImage.map {
-                    NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
+            DispatchQueue.main.async {
+                if self.snapshot != snapshot {
+                    self.snapshot = snapshot
                 }
-                self.latestDetectionCrops = crops
+                if self.latestDetections != detections {
+                    self.latestDetections = detections
+                }
+                if abs(self.processingLatencyMs - latencyMs) > 0.05 {
+                    self.processingLatencyMs = latencyMs
+                }
+                if self.backgroundSuppressedPercent != suppressedPercent {
+                    self.backgroundSuppressedPercent = suppressedPercent
+                }
+                if let previewCGImage {
+                    self.lastCGImage = previewCGImage
+                    self.lastFrameImage = NSImage(
+                        cgImage: previewCGImage,
+                        size: NSSize(width: previewCGImage.width, height: previewCGImage.height)
+                    )
+                }
+                if let maskImage {
+                    self.debugMaskImage = NSImage(cgImage: maskImage, size: NSSize(width: maskImage.width, height: maskImage.height))
+                } else if self.debugMaskImage != nil {
+                    self.debugMaskImage = nil
+                }
+                if !crops.isEmpty || !self.latestDetectionCrops.isEmpty {
+                    self.latestDetectionCrops = crops
+                }
+                self.playCues()
             }
-            self.playCues()
         }
+    }
+
+    private static func makePreviewCGImage(from cgImage: CGImage, maxDimension: Int) -> CGImage {
+        let w = cgImage.width
+        let h = cgImage.height
+        let maxSide = max(w, h)
+        guard maxSide > maxDimension else { return cgImage }
+        let scale = Double(maxDimension) / Double(maxSide)
+        let tw = max(1, Int((Double(w) * scale).rounded()))
+        let th = max(1, Int((Double(h) * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil,
+            width: tw,
+            height: th,
+            bitsPerComponent: 8,
+            bytesPerRow: tw * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return cgImage }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        return ctx.makeImage() ?? cgImage
     }
 
     private func finishBackgroundCapture() {
@@ -422,10 +470,13 @@ final class RaceViewModel: ObservableObject {
             break
         }
         lastStatus = snapshot.status
-        countdownLights = {
+        let lights = {
             if case .countdown(let lights) = snapshot.status { return lights }
             return 0
         }()
+        if countdownLights != lights {
+            countdownLights = lights
+        }
     }
 
     // MARK: - Session control

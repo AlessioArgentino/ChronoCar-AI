@@ -386,7 +386,9 @@ public enum ColorDetector {
             let secondaryColor = car.colorProfile?.secondaryColor ?? car.secondaryColor
             let spreadBonus: Double
             if let profile = car.colorProfile, profile.primarySamples.count > 1 {
-                spreadBonus = min(6.0, profile.spreadLab * 0.5)
+                // Spread includes lightness variation (shadows/highlights), which the
+                // chromaticity matcher already ignores, so only grant a small bonus.
+                spreadBonus = min(2.0, profile.spreadLab * 0.10)
             } else {
                 spreadBonus = 0
             }
@@ -435,14 +437,28 @@ public enum ColorDetector {
             bgYMap = (0..<frame.height).map { min(bgH - 1, ($0 * bgH) / frame.height) }
         }
 
+        // The debug/highlight mask is displayed scaled over the preview, so a
+        // ~320px-wide mask is plenty and avoids allocating/drawing a full 1080p frame.
+        let maskWidth = max(1, (frame.width + stride - 1) / stride)
+        let maskHeight = max(1, (frame.height + stride - 1) / stride)
         var maskBuffer: [UInt8]? = includeDebugMask
-            ? [UInt8](repeating: 0, count: frame.width * frame.height * 4)
+            ? [UInt8](repeating: 0, count: maskWidth * maskHeight * 4)
             : nil
 
         var corridorPixels = 0
         var bgSuppressedPixels = 0
         var perCarCells = [[Int: CarCellStat]](repeating: [:], count: enabledCars.count)
-        var foregroundCells: [Int: GridCell] = [:]
+        let gridCount = gridCols * gridRows
+        let carCount = enabledCars.count
+        var fgCounts = collectForegroundForML ? [Int](repeating: 0, count: gridCount) : []
+        var fgSumX = collectForegroundForML ? [Int](repeating: 0, count: gridCount) : []
+        var fgSumY = collectForegroundForML ? [Int](repeating: 0, count: gridCount) : []
+        var fgMinX = collectForegroundForML ? [Int](repeating: Int.max, count: gridCount) : []
+        var fgMaxX = collectForegroundForML ? [Int](repeating: Int.min, count: gridCount) : []
+        var fgMinY = collectForegroundForML ? [Int](repeating: Int.max, count: gridCount) : []
+        var fgMaxY = collectForegroundForML ? [Int](repeating: Int.min, count: gridCount) : []
+        var fgCarCounts = collectForegroundForML ? [Int](repeating: 0, count: gridCount * carCount) : []
+        var fgCarScores = collectForegroundForML ? [Double](repeating: 0, count: gridCount * carCount) : []
         var sims = [Double](repeating: 0.0, count: enabledCars.count)
 
         let scanPixels: (
@@ -455,6 +471,7 @@ public enum ColorDetector {
                 let py = ny - ay
                 let row = ptr + y * bpr
                 let bgRow = bgPtr.map { $0 + bgYMap[y] * bgBpr }
+                let maskRow = (y / stride) * maskWidth
                 var x = minX
                 while x <= maxX {
                     let nx = (Double(x) + 0.5) / wDouble
@@ -481,7 +498,7 @@ public enum ColorDetector {
                             if suppressed {
                                 bgSuppressedPixels += 1
                                 if maskBuffer != nil {
-                                    let mOff = (y * frame.width + x) * 4
+                                    let mOff = (maskRow + x / stride) * 4
                                     maskBuffer![mOff] = 35
                                     maskBuffer![mOff + 1] = 80
                                     maskBuffer![mOff + 2] = 190
@@ -495,7 +512,7 @@ public enum ColorDetector {
 
                             if let excludedMatcher, excludedMatcher.matches(sample) {
                                 if maskBuffer != nil {
-                                    let mOff = (y * frame.width + x) * 4
+                                    let mOff = (maskRow + x / stride) * 4
                                     maskBuffer![mOff] = 255
                                     maskBuffer![mOff + 1] = 140
                                     maskBuffer![mOff + 2] = 20
@@ -532,25 +549,24 @@ public enum ColorDetector {
                             }
 
                             if collectForegroundForML {
-                                var fgCell = foregroundCells[key] ?? GridCell(carCount: enabledCars.count)
-                                fgCell.count += 1
-                                fgCell.sumX += x
-                                fgCell.sumY += y
-                                if x < fgCell.minX { fgCell.minX = x }
-                                if x > fgCell.maxX { fgCell.maxX = x }
-                                if y < fgCell.minY { fgCell.minY = y }
-                                if y > fgCell.maxY { fgCell.maxY = y }
+                                fgCounts[key] += 1
+                                fgSumX[key] += x
+                                fgSumY[key] += y
+                                if x < fgMinX[key] { fgMinX[key] = x }
+                                if x > fgMaxX[key] { fgMaxX[key] = x }
+                                if y < fgMinY[key] { fgMinY[key] = y }
+                                if y > fgMaxY[key] { fgMaxY[key] = y }
                                 if anyMatch {
+                                    let base = key * carCount
                                     for idx in matchers.indices where sims[idx] > 0 {
-                                        fgCell.carCounts[idx] += 1
-                                        fgCell.carScores[idx] += sims[idx]
+                                        fgCarCounts[base + idx] += 1
+                                        fgCarScores[base + idx] += sims[idx]
                                     }
                                 }
-                                foregroundCells[key] = fgCell
                             }
 
                             if maskBuffer != nil, anyMatch {
-                                let mOff = (y * frame.width + x) * 4
+                                let mOff = (maskRow + x / stride) * 4
                                 let highlight: Bool = {
                                     guard let highlightCarNumber else { return false }
                                     return enabledCars.indices.contains(bestIdx)
@@ -791,6 +807,13 @@ public enum ColorDetector {
 
         // MARK: - Candidate scoring
 
+        // Evaluate the biggest blobs first and bound how many expensive Vision
+        // FeaturePrint calls a single frame may trigger (cluttered scenes must
+        // not stall the live feed).
+        var visualEvaluations = 0
+        let maxVisualEvaluations = 3
+        allClusters.sort { $0.count > $1.count }
+
         var candidates: [DetectionCandidate] = []
         candidates.reserveCapacity(allClusters.count)
 
@@ -808,6 +831,8 @@ public enum ColorDetector {
             var score = colorScore
             var visualScore: Double? = nil
             if useML, car.hasVisualModel {
+                guard visualEvaluations < maxVisualEvaluations else { continue }
+                visualEvaluations += 1
                 if let crop = VisualCarMatcher.croppedCIImage(from: frame, normalizedRect: box, padding: 0.012),
                    let obs = VisualCarMatcher.computeObservation(for: crop) {
                     let ml = VisualCarMatcher.bestSimilarity(
@@ -833,22 +858,46 @@ public enum ColorDetector {
         }
 
         // Foreground/ML proposals: visual recognition can still pick a patterned car
-        // when calibrated colour covers only part of its body.
-        if collectForegroundForML {
+        // when calibrated colour covers only part of its body. Only the two largest
+        // plausible, non-overlapping clusters are evaluated with Vision.
+        if collectForegroundForML, visualEvaluations < maxVisualEvaluations {
             let rawForeground = buildForegroundClusters(
-                from: foregroundCells,
+                counts: fgCounts,
+                sumX: fgSumX,
+                sumY: fgSumY,
+                minX: fgMinX,
+                maxX: fgMaxX,
+                minY: fgMinY,
+                maxY: fgMaxY,
+                carCounts: fgCarCounts,
+                carScores: fgCarScores,
+                carCount: carCount,
                 gridCols: gridCols,
                 gridRows: gridRows
             )
-            for var cluster in rawForeground {
-                let capacity = Double(max(1, (cluster.maxX - cluster.minX + 1) / stride))
-                    * Double(max(1, (cluster.maxY - cluster.minY + 1) / stride))
+            var proposals: [ForegroundCluster] = []
+            let acceptedBoxes = candidates.map(\.box)
+            for cluster in rawForeground {
+                guard cluster.count >= effectiveMinBlobPixels else { continue }
+                let box = makeBox(cluster.minX, cluster.maxX, cluster.minY, cluster.maxY)
+                let area = box.width * box.height
+                guard area >= 0.0008, area <= 0.25 else { continue }
+                let aspectLong = max(box.width / max(box.height, 1e-6), box.height / max(box.width, 1e-6))
+                guard aspectLong >= 1.0, aspectLong <= 8.0 else { continue }
+                let capacity = Double(max(1, (cluster.maxX - cluster.minX + 1 + stride - 1) / stride))
+                    * Double(max(1, (cluster.maxY - cluster.minY + 1 + stride - 1) / stride))
                 let fill = Double(cluster.count) / max(1.0, capacity)
                 guard fill >= 0.12 else { continue }
+                if acceptedBoxes.contains(where: { overlapFraction($0, box) > 0.45 }) { continue }
+                proposals.append(cluster)
+            }
+            proposals.sort { $0.count > $1.count }
+            for cluster in proposals {
+                guard visualEvaluations < maxVisualEvaluations else { break }
+                visualEvaluations += 1
                 let box = makeBox(cluster.minX, cluster.maxX, cluster.minY, cluster.maxY)
-                guard let crop = VisualCarMatcher.croppedCIImage(from: frame, normalizedRect: box, padding: 0.012) else { continue }
-                cluster.featurePrint = VisualCarMatcher.computeObservation(for: crop)
-                guard let obs = cluster.featurePrint else { continue }
+                guard let crop = VisualCarMatcher.croppedCIImage(from: frame, normalizedRect: box, padding: 0.012),
+                      let obs = VisualCarMatcher.computeObservation(for: crop) else { continue }
                 let center = NormalizedPoint(
                     x: (Double(cluster.sumX) / Double(max(1, cluster.count)) + 0.5) / wDouble,
                     y: (Double(cluster.sumY) / Double(max(1, cluster.count)) + 0.5) / hDouble
@@ -867,7 +916,9 @@ public enum ColorDetector {
                     let w = calibration.mlSimilarityWeight
                     let score: Double
                     if colorCoverage < 0.05 {
-                        guard ml >= max(0.42, calibration.minMatchConfidence) else { continue }
+                        // Purely visual proposals need a strong match; otherwise any
+                        // foreground blob in a cluttered scene looks like a car.
+                        guard ml >= max(0.55, calibration.minMatchConfidence) else { continue }
                         score = ml
                     } else {
                         score = (1 - w) * colorScore + w * ml
@@ -917,14 +968,14 @@ public enum ColorDetector {
             if maskBuffer != nil {
                 let colorHSV = car.colorProfile?.primaryColor ?? car.calibratedColor
                 let rgb = colorHSV.rgbComponents
-                let bx0 = max(0, Int(floor(cand.box.minX * wDouble)))
-                let bx1 = min(frame.width - 1, Int(ceil(cand.box.maxX * wDouble)))
-                let by0 = max(0, Int(floor(cand.box.minY * hDouble)))
-                let by1 = min(frame.height - 1, Int(ceil(cand.box.maxY * hDouble)))
+                let bx0 = max(0, Int(floor(cand.box.minX * Double(maskWidth))))
+                let bx1 = min(maskWidth - 1, Int(ceil(cand.box.maxX * Double(maskWidth))))
+                let by0 = max(0, Int(floor(cand.box.minY * Double(maskHeight))))
+                let by1 = min(maskHeight - 1, Int(ceil(cand.box.maxY * Double(maskHeight))))
                 if bx0 <= bx1, by0 <= by1 {
                     for y in by0...by1 {
                         for x in bx0...bx1 {
-                            let mOff = (y * frame.width + x) * 4
+                            let mOff = (y * maskWidth + x) * 4
                             if maskBuffer![mOff + 3] > 0 {
                                 maskBuffer![mOff] = UInt8(min(255, max(0, Int(rgb.red * 255))))
                                 maskBuffer![mOff + 1] = UInt8(min(255, max(0, Int(rgb.green * 255))))
@@ -938,7 +989,7 @@ public enum ColorDetector {
         }
 
         let maskImage: CGImage? = maskBuffer.flatMap { buf in
-            makeMaskCGImage(buffer: buf, width: frame.width, height: frame.height)
+            makeMaskCGImage(buffer: buf, width: maskWidth, height: maskHeight)
         }
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startClock) * 1000.0
@@ -958,32 +1009,42 @@ public enum ColorDetector {
     // MARK: - Foreground clustering (ML proposals)
 
     private static func buildForegroundClusters(
-        from cells: [Int: GridCell],
+        counts: [Int],
+        sumX: [Int],
+        sumY: [Int],
+        minX: [Int],
+        maxX: [Int],
+        minY: [Int],
+        maxY: [Int],
+        carCounts: [Int],
+        carScores: [Double],
+        carCount: Int,
         gridCols: Int,
         gridRows: Int
     ) -> [ForegroundCluster] {
-        guard !cells.isEmpty else { return [] }
-        var visited = Set<Int>()
+        let gridCount = min(counts.count, gridCols * gridRows)
+        guard gridCount > 0 else { return [] }
+        var visited = [Bool](repeating: false, count: gridCount)
         var clusters: [ForegroundCluster] = []
-        for start in cells.keys.sorted() where !visited.contains(start) {
+        for start in 0..<gridCount where counts[start] > 0 && !visited[start] {
             var queue = [start]
-            visited.insert(start)
+            visited[start] = true
             var qIdx = 0
-            var acc = ForegroundCluster(carCount: cells[start]?.carCounts.count ?? 0)
+            var acc = ForegroundCluster(carCount: carCount)
             while qIdx < queue.count {
                 let key = queue[qIdx]
                 qIdx += 1
-                guard let cell = cells[key] else { continue }
-                acc.count += cell.count
-                acc.sumX += cell.sumX
-                acc.sumY += cell.sumY
-                if cell.minX < acc.minX { acc.minX = cell.minX }
-                if cell.maxX > acc.maxX { acc.maxX = cell.maxX }
-                if cell.minY < acc.minY { acc.minY = cell.minY }
-                if cell.maxY > acc.maxY { acc.maxY = cell.maxY }
-                for idx in cell.carCounts.indices {
-                    acc.carCounts[idx] += cell.carCounts[idx]
-                    acc.carScores[idx] += cell.carScores[idx]
+                acc.count += counts[key]
+                acc.sumX += sumX[key]
+                acc.sumY += sumY[key]
+                if minX[key] < acc.minX { acc.minX = minX[key] }
+                if maxX[key] > acc.maxX { acc.maxX = maxX[key] }
+                if minY[key] < acc.minY { acc.minY = minY[key] }
+                if maxY[key] > acc.maxY { acc.maxY = maxY[key] }
+                let base = key * carCount
+                for idx in 0..<carCount {
+                    acc.carCounts[idx] += carCounts[base + idx]
+                    acc.carScores[idx] += carScores[base + idx]
                 }
                 let gx = key % gridCols
                 let gy = key / gridCols
@@ -992,11 +1053,11 @@ public enum ColorDetector {
                 let x0 = max(0, gx - 1)
                 let x1 = min(gridCols - 1, gx + 1)
                 for ny in y0...y1 {
-                    let base = ny * gridCols
+                    let rowBase = ny * gridCols
                     for nx in x0...x1 {
-                        let nKey = base + nx
-                        if nKey != key, !visited.contains(nKey), cells[nKey] != nil {
-                            visited.insert(nKey)
+                        let nKey = rowBase + nx
+                        if nKey < gridCount, !visited[nKey], counts[nKey] > 0 {
+                            visited[nKey] = true
                             queue.append(nKey)
                         }
                     }

@@ -172,6 +172,7 @@ struct RegressionTests {
         #expect(Set(withBackground.detections.map(\.carNumber)) == Set([2]))
         #expect((withBackground.backgroundSuppressedRatio ?? 0) > 0.05)
         #expect(withBackground.debugMaskImage != nil)
+        #expect((withBackground.debugMaskImage?.width ?? Int.max) <= 320)
     }
 
     @Test("Median frame from a burst removes moving cars and persistence round-trips the background")
@@ -291,6 +292,130 @@ struct RegressionTests {
         calibration.useVisualMLMatching = true
         let withVisual = ColorDetector.detect(in: lookalikeFrame, cars: [patternedCar], calibration: calibration)
         #expect(withVisual.detections.isEmpty, "visual matching must veto the lookalike")
+    }
+
+    @Test("Wide-spread visual references never turn black-and-white foreground into a phantom car")
+    func wideSpreadReferencesDoNotPhantomMatch() throws {
+        let referenceScenes: [[SceneRect]] = [
+            [(rect: CGRect(x: 0.15, y: 0.15, width: 0.70, height: 0.25), color: RGBColor(red: 0.90, green: 0.10, blue: 0.10))],
+            [
+                (rect: CGRect(x: 0.20, y: 0.20, width: 0.25, height: 0.60), color: RGBColor(red: 0.10, green: 0.85, blue: 0.15)),
+                (rect: CGRect(x: 0.55, y: 0.30, width: 0.25, height: 0.40), color: RGBColor(red: 0.95, green: 0.90, blue: 0.10))
+            ],
+            [
+                (rect: CGRect(x: 0.30, y: 0.10, width: 0.40, height: 0.15), color: RGBColor(red: 0.10, green: 0.20, blue: 0.95)),
+                (rect: CGRect(x: 0.10, y: 0.55, width: 0.80, height: 0.20), color: RGBColor(red: 0.95, green: 0.95, blue: 0.95))
+            ],
+            [(rect: CGRect(x: 0.10, y: 0.10, width: 0.80, height: 0.80), color: RGBColor(red: 0.05, green: 0.40, blue: 0.35))],
+            [(rect: CGRect(x: 0.25, y: 0.25, width: 0.50, height: 0.50), color: RGBColor(red: 0.95, green: 0.50, blue: 0.05))]
+        ]
+        let fullRect = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+        var references: [Data] = []
+        for rects in referenceScenes {
+            let frame = PixelFrame(cgImage: renderScene(width: 320, height: 180, rects: rects))
+            references.append(try #require(VisualCarMatcher.extractFeaturePrintData(from: frame, normalizedRect: fullRect)))
+        }
+
+        // Sanity: a reference still matches the car's own stored snapshots strongly.
+        let firstReference = try #require(VisualCarMatcher.decodeObservation(from: references[0]))
+        #expect(VisualCarMatcher.bestSimilarity(candidate: firstReference, referenceSamplesData: references) > 0.8)
+
+        // Black-and-white checker foreground: has no red pixels, only visual proposals could fire.
+        let background = PixelFrame(cgImage: renderScene(width: 640, height: 360))
+        var checkerRects: [SceneRect] = []
+        for row in 0..<8 {
+            for col in 0..<8 where (row + col) % 2 == 0 {
+                checkerRects.append((
+                    rect: CGRect(x: 0.40 + Double(col) * 0.022, y: 0.34 + Double(row) * 0.022, width: 0.022, height: 0.022),
+                    color: RGBColor(red: 0.05, green: 0.05, blue: 0.05)
+                ))
+            }
+        }
+        let checkerFrame = renderScene(width: 640, height: 360, rects: checkerRects)
+        let checkerCrop = CGRect(x: 0.40, y: 0.34, width: 0.176, height: 0.176)
+        let candidateData = try #require(VisualCarMatcher.extractFeaturePrintData(from: PixelFrame(cgImage: checkerFrame), normalizedRect: checkerCrop))
+        let candidate = try #require(VisualCarMatcher.decodeObservation(from: candidateData))
+        let similarity = VisualCarMatcher.bestSimilarity(candidate: candidate, referenceSamplesData: references)
+        #expect(similarity < 0.28, "diverse stored snapshots must not inflate an unrelated object's similarity")
+
+        let phantomCar = CarProfile(
+            carNumber: 1,
+            name: "Rosso",
+            calibratedColor: HSVColor(hue: 357, saturation: 0.9, value: 0.42),
+            appearanceSamplesData: references,
+            qrPayload: "C1",
+            isEnabled: true
+        )
+        var calibration = baseCalibration()
+        calibration.useVisualMLMatching = true
+        calibration.useBackgroundSubtraction = true
+        let result = ColorDetector.detect(
+            in: PixelFrame(cgImage: checkerFrame),
+            timestamp: 1.0,
+            cars: [phantomCar],
+            calibration: calibration,
+            backgroundFrame: background
+        )
+        #expect(result.detections.isEmpty, "a black-and-white foreground blob must never become the red car")
+    }
+
+    @Test("Noisy colour profile samples do not widen matching to a distant red object")
+    func noisyProfileSpreadDoesNotWidenThreshold() {
+        let target = HSVColor(hue: 357, saturation: 0.9, value: 0.42)
+        let bright = HSVColor(hue: 357, saturation: 0.9, value: 0.95)
+        let samples = Array(repeating: target, count: 7) + Array(repeating: bright, count: 3)
+        let profile = CarColorProfile(primarySamples: samples, secondarySamples: [], passes: 1)
+        #expect(profile.spreadLab > 16)
+
+        let car = CarProfile(
+            carNumber: 1,
+            name: "Rosso",
+            calibratedColor: target,
+            qrPayload: "C1",
+            isEnabled: true,
+            colorProfile: profile
+        )
+        var calibration = baseCalibration()
+        calibration.useVisualMLMatching = false
+        calibration.useBackgroundSubtraction = false
+
+        let rim = HSVColor(hue: 11, saturation: 0.805, value: 0.75)
+        let distance = ColorMath.chromaticDistance(
+            ColorMath.chromatic(from: target),
+            ColorMath.chromatic(from: rim)
+        )
+        #expect(distance > 30 && distance < 33.5, "distance must sit between the tight and widened thresholds")
+
+        let rimFrame = renderScene(rects: [
+            (rect: CGRect(x: 0.455, y: 0.43, width: 0.09, height: 0.09), color: rim.rgbComponents)
+        ])
+        #expect(ColorDetector.detect(in: rimFrame, cars: [car], calibration: calibration).detections.isEmpty)
+
+        let nearFrame = renderScene(rects: [
+            (rect: CGRect(x: 0.455, y: 0.43, width: 0.09, height: 0.09), color: target.rgbComponents)
+        ])
+        let nearResult = ColorDetector.detect(in: nearFrame, cars: [car], calibration: calibration)
+        #expect(nearResult.detections.count == 1)
+    }
+
+    @Test("Static suppressor keeps suppressing an object across detection drop-outs")
+    func staticSuppressorHandlesFlicker() {
+        let car = CarProfile.defaultRoster()[0]
+        let detection = CarDetection(
+            carId: car.id,
+            carNumber: car.carNumber,
+            center: NormalizedPoint(x: 0.50, y: 0.50),
+            boundingBox: CGRect(x: 0.46, y: 0.46, width: 0.08, height: 0.08),
+            confidence: 0.95,
+            technology: .color
+        )
+        var suppressor = StaticObjectSuppressor()
+        let first = suppressor.filter(detections: [detection], timestamp: 0.0, holdSeconds: 0.5)
+        #expect(first.count == 1)
+        #expect(suppressor.filter(detections: [detection], timestamp: 1.0, holdSeconds: 0.5).isEmpty)
+        // Flicker with a 1.5 s gap: the old 0.75 s history window treated this as a new object.
+        #expect(suppressor.filter(detections: [detection], timestamp: 2.5, holdSeconds: 0.5).isEmpty)
+        #expect(suppressor.filter(detections: [detection], timestamp: 4.0, holdSeconds: 0.5).isEmpty)
     }
 
     @Test("Legacy persisted JSON without new fields migrates with safe defaults")

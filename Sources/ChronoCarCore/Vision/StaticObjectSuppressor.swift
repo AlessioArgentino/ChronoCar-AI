@@ -14,10 +14,13 @@ struct StaticObjectSuppressor: Sendable {
     }
 
     private var states: [UUID: State] = [:]
-    /// Normalized displacement above which an object is considered moving (> ~11 px at 640 wide).
-    private let movementThreshold: Double = 0.018
-    /// If an object is not seen for this long, its motion history is discarded.
-    private let maxObservationGap: Double = 0.75
+    /// Normalized displacement above which an object is considered moving
+    /// (~40 px at 1080p, ~13 px at 360p). Kept a bit larger than typical centroid
+    /// jitter so a flickering static object cannot reset its own hold timer.
+    private let movementThreshold: Double = 0.04
+    /// Keep the motion history across short drop-outs: a static object that
+    /// flickers in and out must stay suppressed instead of getting a fresh pass.
+    private let maxHistoryGap: Double = 3.0
 
     mutating func reset() {
         states.removeAll()
@@ -37,7 +40,7 @@ struct StaticObjectSuppressor: Sendable {
             seen.insert(det.carId)
             if var state = states[det.carId],
                timestamp >= state.lastSeen,
-               timestamp - state.lastSeen <= maxObservationGap {
+               timestamp - state.lastSeen <= maxHistoryGap {
                 let moved = hypot(
                     det.center.x - state.anchor.x,
                     det.center.y - state.anchor.y
@@ -63,7 +66,7 @@ struct StaticObjectSuppressor: Sendable {
         }
 
         // Prune stale entries so the dictionary never grows unbounded.
-        for (id, state) in states where !seen.contains(id) && timestamp - state.lastSeen > 1.5 {
+        for (id, state) in states where !seen.contains(id) && timestamp - state.lastSeen > 4.0 {
             states.removeValue(forKey: id)
         }
         return kept

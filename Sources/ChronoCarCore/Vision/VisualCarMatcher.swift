@@ -66,26 +66,22 @@ public enum VisualCarMatcher {
     }
 
     /// Returns similarity in [0, 1] between a candidate observation and a car's stored reference samples.
-    /// FeaturePrint distances are normalised against the spread of the car's own reference snapshots
-    /// (variants extracted from the same calibration box), so the gate adapts to the imagery:
-    /// a slightly shifted live crop stays close to the references, while a different object with a
-    /// similar palette sits far outside the reference spread.
+    ///
+    /// FeaturePrint distances observed on real crops: ~0.10-0.55 for the same object
+    /// under framing/lighting changes, ~0.75-1.20 for a different object. The scale is
+    /// bounded (0.68...0.90) so noisy/very diverse stored snapshots can never inflate a
+    /// random object's similarity into the acceptance range.
     public static func bestSimilarity(
         candidate: VNFeaturePrintObservation,
         referenceSamplesData: [Data]
     ) -> Double {
-        var refs: [VNFeaturePrintObservation] = []
-        refs.reserveCapacity(referenceSamplesData.count)
-        for data in referenceSamplesData {
-            if let ref = decodeObservation(from: data) {
-                refs.append(ref)
-            }
-        }
-        guard !refs.isEmpty else { return 0.0 }
+        guard !referenceSamplesData.isEmpty else { return 0.0 }
+        let references = cachedReferences(referenceSamplesData)
+        guard !references.observations.isEmpty else { return 0.0 }
 
         var minDistance = Float.greatestFiniteMagnitude
         var compared = false
-        for ref in refs {
+        for ref in references.observations {
             var dist: Float = 0
             do {
                 try candidate.computeDistance(&dist, to: ref)
@@ -97,21 +93,77 @@ public enum VisualCarMatcher {
         }
         guard compared else { return 0.0 }
 
+        let scale = Double(max(0.68, min(0.90, 0.68 + Double(references.maxSpread) * 0.25)))
+        let similarity = 1.0 - Double(minDistance) / scale
+        return max(0.0, min(1.0, similarity))
+    }
+
+    private struct ReferenceKey: Hashable {
+        let count: Int
+        let fingerprint: UInt64
+    }
+
+    private struct CachedReferences {
+        let observations: [VNFeaturePrintObservation]
+        let maxSpread: Float
+    }
+
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var referenceCache: [ReferenceKey: CachedReferences] = [:]
+
+    /// FNV-1a over the ENTIRE content of every sample. Archived FeaturePrint blobs
+    /// share identical plist headers/trailers and (for same-sized crops) identical
+    /// byte counts, so hashing only the prefix/suffix collided across genuinely
+    /// different reference sets and served stale cached observations. Hashing the
+    /// full payload makes each distinct set produce a distinct key.
+    private static func referenceKey(for dataArray: [Data]) -> ReferenceKey {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for data in dataArray {
+            hash ^= UInt64(data.count)
+            hash = hash &* 1_099_511_628_211
+            data.withUnsafeBytes { raw in
+                for byte in raw {
+                    hash ^= UInt64(byte)
+                    hash = hash &* 1_099_511_628_211
+                }
+            }
+        }
+        return ReferenceKey(count: dataArray.count, fingerprint: hash)
+    }
+
+    private static func cachedReferences(_ dataArray: [Data]) -> CachedReferences {
+        let key = referenceKey(for: dataArray)
+        cacheLock.lock()
+        if let cached = referenceCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        var observations: [VNFeaturePrintObservation] = []
+        observations.reserveCapacity(dataArray.count)
+        for data in dataArray {
+            if let obs = decodeObservation(from: data) {
+                observations.append(obs)
+            }
+        }
         var maxSpread: Float = 0
-        if refs.count > 1 {
-            for i in 0..<refs.count {
-                for j in (i + 1)..<refs.count {
+        if observations.count > 1 {
+            for i in 0..<observations.count {
+                for j in (i + 1)..<observations.count {
                     var dist: Float = 0
-                    if (try? refs[i].computeDistance(&dist, to: refs[j])) != nil {
+                    if (try? observations[i].computeDistance(&dist, to: observations[j])) != nil {
                         maxSpread = max(maxSpread, dist)
                     }
                 }
             }
         }
-        // Small floor keeps the gate meaningful when only a single snapshot exists.
-        let scale = Double(max(0.5, maxSpread * 3.0))
-        let similarity = 1.0 - Double(minDistance) / scale
-        return max(0.0, min(1.0, similarity))
+        let entry = CachedReferences(observations: observations, maxSpread: maxSpread)
+        cacheLock.lock()
+        if referenceCache.count > 64 { referenceCache.removeAll(keepingCapacity: true) }
+        referenceCache[key] = entry
+        cacheLock.unlock()
+        return entry
     }
 
     public static func croppedCIImage(from frame: PixelFrame, normalizedRect: CGRect, padding: Double = 0.0) -> CIImage? {

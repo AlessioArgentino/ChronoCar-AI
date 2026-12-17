@@ -123,6 +123,32 @@ struct LineCrossingTrackerTests {
         #expect(hits.count == 1)
     }
 
+    @Test("Sub-threshold centroid jitter across the finish line never fires a crossing")
+    func centroidJitterAcrossLineDoesNotTrigger() {
+        let car = CarProfile.defaultRoster()[0]
+        let config = CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
+            finishLineEnd: NormalizedPoint(x: 0.5, y: 0.8),
+            corridorHalfWidth: 0.08,
+            crossingDirection: .either,
+            minLapIntervalSeconds: 1.0
+        )
+        var tracker = LineCrossingTracker()
+        var crossings = 0
+        for step in 0..<120 {
+            // Flickers back and forth ±0.002 around the line (0.004 total movement,
+            // below the movement gate but above a detector's raw pixel noise).
+            let x = step % 2 == 0 ? 0.502 : 0.498
+            let t = Double(step) / 30.0
+            crossings += tracker.process(
+                detections: [makeDetection(car: car, x: x, y: 0.5)],
+                timestamp: t,
+                calibration: config
+            ).count
+        }
+        #expect(crossings == 0)
+    }
+
     @Test("Ignores detections outside the finish line segment corridor")
     func ignoresOutsideCorridor() {
         let car = CarProfile.defaultRoster()[2]
@@ -162,5 +188,63 @@ struct LineCrossingTrackerTests {
         // Frame 2: fast car already stepped just past corridor on left side (x=0.43 -> signedDist = +0.07 > 0.05)
         let step2 = tracker.process(detections: [makeDetection(car: car, x: 0.43, y: 0.5)], timestamp: 1.033, calibration: config)
         #expect(step2.count == 1)
+    }
+
+    @Test("Consecutive fast laps within the cooldown both count after the car goes away and returns")
+    func consecutiveFastLapsWithinCooldownBothCount() {
+        let car = CarProfile.defaultRoster()[0]
+        // Field-like config: wide corridor and a short lap-interval cooldown that is
+        // LONGER than the car's true lap period, the exact setup that used to swallow
+        // every other fast lap.
+        let config = CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
+            finishLineEnd: NormalizedPoint(x: 0.5, y: 0.8),
+            corridorHalfWidth: 0.2,
+            crossingDirection: .either,
+            minLapIntervalSeconds: 1.03
+        )
+        var tracker = LineCrossingTracker()
+
+        // Lap 1: approach from the right and cross forward.
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.56, y: 0.5)], timestamp: 0.90, calibration: config)
+        let first = tracker.process(detections: [makeDetection(car: car, x: 0.44, y: 0.5)], timestamp: 0.95, calibration: config)
+        #expect(first.count == 1)
+
+        // The car completes a full lap: it disappears, then re-enters on the RIGHT side
+        // (opposite of where lap 1 left it) and approaches the line smoothly.
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.72, y: 0.5)], timestamp: 1.80, calibration: config)
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.62, y: 0.5)], timestamp: 1.85, calibration: config)
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.56, y: 0.5)], timestamp: 1.90, calibration: config)
+
+        // Lap 2: cross forward again only 1.00s after lap 1 — inside the 1.03s cooldown,
+        // but genuine because the car went away and came back on the opposite side.
+        let second = tracker.process(detections: [makeDetection(car: car, x: 0.44, y: 0.5)], timestamp: 1.95, calibration: config)
+        #expect(second.count == 1)
+    }
+
+    @Test("Fast lap faster than the cooldown still registers every pass in a simulated run")
+    func fastLapFasterThanCooldownRegistersEveryPass() {
+        let roster = CarProfile.defaultRoster(activeCount: 1)
+        let sim = TrackSimulator(cars: roster, lapSecondsPerCar: [1.0])
+        var calibration = sim.defaultCalibration()
+        calibration.corridorHalfWidth = 0.2
+        // Cooldown deliberately longer than the 1.0s lap period.
+        calibration.minLapIntervalSeconds = 1.03
+        var processor = FrameProcessor()
+
+        var laps = 0
+        var t = 0.0
+        let totalTime = 5.0
+        while t <= totalTime + 1e-9 {
+            let cgImage = try! sim.renderFrame(at: t)
+            let output = processor.process(
+                cgImage: cgImage, timestamp: t, cars: roster,
+                calibration: calibration, technology: .color
+            )
+            laps += output.crossings.count
+            t += 1.0 / 60.0
+        }
+        // Over 5s a 1.0s-lap car crosses ~5 times; every pass must register.
+        #expect(laps >= 4)
     }
 }

@@ -204,6 +204,63 @@ public struct PixelFrame: @unchecked Sendable {
         }
     }
 
+    /// Box-filtered downscale used for background references and light-weight
+    /// previews, avoiding a full-resolution CoreGraphics redraw per captured frame.
+    public func downscaled(maxDimension: Int) -> PixelFrame? {
+        guard width > 0, height > 0 else { return nil }
+        let maxSide = max(width, height)
+        let targetMax = max(16, min(maxDimension, maxSide))
+        if targetMax >= maxSide {
+            guard let bytes = rgbaBytes() else { return nil }
+            return PixelFrame(rgba: bytes, width: width, height: height)
+        }
+        let scale = Double(targetMax) / Double(maxSide)
+        let tw = max(1, Int((Double(width) * scale).rounded()))
+        let th = max(1, Int((Double(height) * scale).rounded()))
+        var out = [UInt8](repeating: 255, count: tw * th * 4)
+        let processed: Bool? = withUnsafeBytes { ptr, bpr, isBGRA in
+            for y in 0..<th {
+                let sy0 = (y * height) / th
+                let sy1 = min(height, max(sy0 + 1, ((y + 1) * height) / th))
+                for x in 0..<tw {
+                    let sx0 = (x * width) / tw
+                    let sx1 = min(width, max(sx0 + 1, ((x + 1) * width) / tw))
+                    var sr = 0, sg = 0, sb = 0, n = 0
+                    for sy in sy0..<sy1 {
+                        let row = ptr + sy * bpr
+                        for sx in sx0..<sx1 {
+                            let off = sx * 4
+                            if isBGRA {
+                                sb += Int(row[off])
+                                sg += Int(row[off + 1])
+                                sr += Int(row[off + 2])
+                            } else {
+                                sr += Int(row[off])
+                                sg += Int(row[off + 1])
+                                sb += Int(row[off + 2])
+                            }
+                            n += 1
+                        }
+                    }
+                    let d = (y * tw + x) * 4
+                    if n > 0 {
+                        out[d] = UInt8(sr / n)
+                        out[d + 1] = UInt8(sg / n)
+                        out[d + 2] = UInt8(sb / n)
+                    } else {
+                        out[d] = 0
+                        out[d + 1] = 0
+                        out[d + 2] = 0
+                    }
+                    out[d + 3] = 255
+                }
+            }
+            return true
+        }
+        guard let processed, processed else { return nil }
+        return PixelFrame(rgba: out, width: tw, height: th)
+    }
+
     /// Materializes a CGImage (useful for thumbnails/eyedropper on camera pixel buffers).
     public func makeCGImage() -> CGImage? {
         if let cgImage { return cgImage }
