@@ -17,7 +17,7 @@ struct QRStudio: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Cars (up to 8)").font(.headline)
+            Text("Auto (max 8)").font(.headline)
             List {
                 ForEach(viewModel.roster.indices, id: \.self) { index in
                     HStack(spacing: 10) {
@@ -34,7 +34,7 @@ struct QRStudio: View {
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Preview") { selectedCarIndex = index }
+                        Button("Anteprima") { selectedCarIndex = index }
                     }
                     .onTapGesture { selectedCarIndex = index }
                 }
@@ -42,9 +42,9 @@ struct QRStudio: View {
             .listStyle(.plain)
             .frame(maxHeight: 260)
 
-            GroupBox("Sticker export") {
+            GroupBox("Esporta adesivi") {
                 VStack(alignment: .leading, spacing: 10) {
-                    Picker("QR format", selection: $format) {
+                    Picker("Formato QR", selection: $format) {
                         ForEach(QRCodeFormat.allCases) { item in
                             Text(item.displayName).tag(item)
                         }
@@ -52,16 +52,16 @@ struct QRStudio: View {
                     .frame(width: 260)
 
                     HStack {
-                        Text("Size: \(Int(stickerSizeMM)) mm")
+                        Text("Dimensione: \(Int(stickerSizeMM)) mm")
                         Slider(value: $stickerSizeMM, in: 8.0...40.0)
                     }
-                    Stepper("Copies per car: \(copiesPerCar)", value: $copiesPerCar, in: 1...12)
+                    Stepper("Copie per auto: \(copiesPerCar)", value: $copiesPerCar, in: 1...12)
 
                     HStack {
-                        Button("Export PNG") { exportPNG() }
-                        Button("Export SVG") { exportSVG() }
-                        Button("Export A4 PDF sheet") { exportPDFSheet() }
-                        Button("Save roster") { viewModel.saveRoster() }
+                        Button("Esporta PNG") { exportPNG() }
+                        Button("Esporta SVG") { exportSVG() }
+                        Button("Esporta foglio A4 PDF") { exportPDFSheet() }
+                        Button("Salva auto") { viewModel.saveRoster() }
                     }
                     if !statusMessage.isEmpty {
                         Text(statusMessage).font(.callout).foregroundStyle(.secondary)
@@ -80,9 +80,9 @@ struct QRStudio: View {
         do {
             let data = try QRCodeExporter.exportPNG(car: car, format: format, targetSizeMM: stickerSizeMM)
             try data.write(to: url, options: [.atomic])
-            statusMessage = "PNG written to \(url.lastPathComponent)."
+            statusMessage = "PNG scritto in \(url.lastPathComponent)."
         } catch {
-            statusMessage = "PNG export failed: \(error.localizedDescription)"
+            statusMessage = "Esportazione PNG non riuscita: \(error.localizedDescription)"
         }
     }
 
@@ -93,15 +93,15 @@ struct QRStudio: View {
         do {
             let svg = try QRCodeExporter.exportSVG(car: car, format: format, targetSizeMM: stickerSizeMM)
             try svg.write(to: url, atomically: true, encoding: .utf8)
-            statusMessage = "SVG written to \(url.lastPathComponent)."
+            statusMessage = "SVG scritto in \(url.lastPathComponent)."
         } catch {
-            statusMessage = "SVG export failed: \(error.localizedDescription)"
+            statusMessage = "Esportazione SVG non riuscita: \(error.localizedDescription)"
         }
     }
 
     private func exportPDFSheet() {
         let activeCars = viewModel.roster.filter(\.isEnabled)
-        guard let url = savePanelURL([.pdf], suggested: "chronocar-sticker-sheet.pdf") else { return }
+        guard let url = savePanelURL([.pdf], suggested: "chronocar-foglio-adesivi.pdf") else { return }
         do {
             let data = try QRCodeExporter.exportA4StickerSheetPDF(
                 cars: activeCars,
@@ -110,9 +110,9 @@ struct QRStudio: View {
                 copiesPerCar: copiesPerCar
             )
             try data.write(to: url, options: [.atomic])
-            statusMessage = "PDF sheet written to \(url.lastPathComponent)."
+            statusMessage = "Foglio PDF scritto in \(url.lastPathComponent)."
         } catch {
-            statusMessage = "PDF export failed: \(error.localizedDescription)"
+            statusMessage = "Esportazione PDF non riuscita: \(error.localizedDescription)"
         }
     }
 

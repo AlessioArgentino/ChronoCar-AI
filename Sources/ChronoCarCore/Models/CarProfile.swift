@@ -1,6 +1,3 @@
-// Copyright 2026 Alessio Argentino
-// SPDX-License-Identifier: Apache-2.0
-
 import Foundation
 
 public struct RGBColor: Codable, Equatable, Sendable, Hashable {
@@ -83,8 +80,14 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
     public var name: String
     public var driverName: String
     public var calibratedColor: HSVColor
+    public var secondaryColor: HSVColor?
+    public var appearanceSamplesData: [Data]
     public var qrPayload: String
     public var isEnabled: Bool
+
+    public var hasVisualModel: Bool {
+        !appearanceSamplesData.isEmpty
+    }
 
     public init(
         id: UUID = UUID(),
@@ -92,6 +95,8 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
         name: String,
         driverName: String = "",
         calibratedColor: HSVColor,
+        secondaryColor: HSVColor? = nil,
+        appearanceSamplesData: [Data] = [],
         qrPayload: String,
         isEnabled: Bool = true
     ) {
@@ -100,12 +105,31 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
         self.name = name
         self.driverName = driverName
         self.calibratedColor = calibratedColor
+        self.secondaryColor = secondaryColor
+        self.appearanceSamplesData = appearanceSamplesData
         self.qrPayload = qrPayload
         self.isEnabled = isEnabled
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, carNumber, name, driverName, calibratedColor, secondaryColor, appearanceSamplesData, qrPayload, isEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        carNumber = try container.decode(Int.self, forKey: .carNumber)
+        name = try container.decode(String.self, forKey: .name)
+        driverName = try container.decodeIfPresent(String.self, forKey: .driverName) ?? ""
+        calibratedColor = try container.decode(HSVColor.self, forKey: .calibratedColor)
+        secondaryColor = try container.decodeIfPresent(HSVColor.self, forKey: .secondaryColor)
+        appearanceSamplesData = try container.decodeIfPresent([Data].self, forKey: .appearanceSamplesData) ?? []
+        qrPayload = try container.decode(String.self, forKey: .qrPayload)
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+    }
+
     /// Provides 8 high-contrast default 1:43 RC car profiles with well-separated hues.
-    public static func defaultRoster(activeCount: Int = 6) -> [CarProfile] {
+    public static func defaultRoster(activeCount: Int = 2) -> [CarProfile] {
         let presets: [(String, HSVColor)] = [
             ("Rosso Corsa #1", HSVColor(hue: 4, saturation: 0.92, value: 0.92)),
             ("Blu Elettrico #2", HSVColor(hue: 215, saturation: 0.90, value: 0.92)),
@@ -118,7 +142,9 @@ public struct CarProfile: Identifiable, Codable, Equatable, Sendable, Hashable {
         ]
         return presets.enumerated().map { idx, preset in
             let number = idx + 1
+            let deterministicID = UUID(uuidString: "00000000-0000-0000-0000-00000000000\(number)") ?? UUID()
             return CarProfile(
+                id: deterministicID,
                 carNumber: number,
                 name: preset.0,
                 driverName: "Pilota \(number)",

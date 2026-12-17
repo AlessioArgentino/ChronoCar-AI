@@ -6,6 +6,7 @@
 
 import Foundation
 import CoreGraphics
+import ImageIO
 import UniformTypeIdentifiers
 
 let iconSpecs: [(side: Int, name: String)] = [
@@ -76,14 +77,17 @@ func drawIcon(side: Int) -> CGImage {
     let tilePath = CGPath(roundedRect: tileRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
     context.addPath(tilePath)
     context.clip()
-    let gradient = CGGradient(
+    // Two-color vertical ramp; nil locations = evenly spaced 0...1.
+    guard let gradient = CGGradient(
         colorsSpace: colorSpace,
-        components: [
-            0.13, 0.13, 0.16, 1.0,   // top-ish charcoal
-            0.04, 0.04, 0.05, 1.0,   // near-black
-        ],
-        locations: [0.0, 1.0]
-    )
+        colors: [
+            CGColor(red: 0.13, green: 0.13, blue: 0.16, alpha: 1.0),  // top-ish charcoal
+            CGColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0),  // near-black
+        ] as CFArray,
+        locations: nil
+    ) else {
+        fatalError("Failed to create gradient for icon")
+    }
     context.drawLinearGradient(
         gradient,
         start: CGPoint(x: 0, y: CGFloat(side)),

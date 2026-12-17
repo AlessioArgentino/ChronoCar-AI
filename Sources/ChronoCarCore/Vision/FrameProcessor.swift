@@ -1,6 +1,3 @@
-// Copyright 2026 Alessio Argentino
-// SPDX-License-Identifier: Apache-2.0
-
 import Foundation
 import CoreGraphics
 
@@ -11,11 +8,18 @@ public struct ProcessedFrameOutput: Sendable {
 
 public struct FrameProcessor: Sendable {
     public private(set) var tracker = LineCrossingTracker()
+    public var backgroundFrame: PixelFrame?
 
-    public init() {}
+    public init(backgroundFrame: PixelFrame? = nil) {
+        self.backgroundFrame = backgroundFrame
+    }
 
     public mutating func resetTracker() {
         tracker.reset()
+    }
+
+    public mutating func setBackgroundFrame(_ frame: PixelFrame?) {
+        self.backgroundFrame = frame
     }
 
     public mutating func process(
@@ -54,7 +58,8 @@ public struct FrameProcessor: Sendable {
                 timestamp: timestamp,
                 cars: cars,
                 calibration: calibration,
-                includeDebugMask: includeDebugMask
+                includeDebugMask: includeDebugMask,
+                backgroundFrame: backgroundFrame
             )
         case .microQR:
             let detections = QRDetector.detect(in: frame, cars: cars, calibration: calibration)

@@ -55,6 +55,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSCameraUsageDescription</key>
     <string>ChronoCar uses the camera to detect race cars and count finish-line crossings.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key>
+    <true/>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright 2026 Alessio Argentino</string>
 </dict>

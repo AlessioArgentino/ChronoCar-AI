@@ -10,7 +10,7 @@ final class SoundManager {
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    private let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channelCount: 1)!
+    private let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
     private let engineReady: Bool
 
     init() {
@@ -44,7 +44,7 @@ final class SoundManager {
         buffer.frameLength = frameCount
         guard let channel = buffer.floatChannelData?[0] else { return }
 
-        let fadeFrames = max(1, frameCount / 10)
+        let fadeFrames = max(1, Int(frameCount) / 10)
         let angularStep = 2.0 * Double.pi * frequencyHz / 44_100.0
         for i in 0..<Int(frameCount) {
             var envelope = 1.0
@@ -55,6 +55,6 @@ final class SoundManager {
             }
             channel[i] = Float(sin(angularStep * Double(i)) * envelope * 0.22)
         }
-        player.scheduleBuffer(buffer, at: nil, options: [], completion: nil)
+        player.scheduleBuffer(buffer, completionHandler: nil)
     }
 }

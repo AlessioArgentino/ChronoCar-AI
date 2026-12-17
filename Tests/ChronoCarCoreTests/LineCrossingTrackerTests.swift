@@ -122,4 +122,25 @@ struct LineCrossingTrackerTests {
         #expect(outY.isEmpty)
         #expect(outX.isEmpty)
     }
+
+    @Test("Triggers crossing when fast car steps from inside corridor to outside opposite side on next frame")
+    func fastCarCrossesAcrossCorridorBoundary() {
+        let car = CarProfile.defaultRoster()[0]
+        let config = CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
+            finishLineEnd: NormalizedPoint(x: 0.5, y: 0.8),
+            corridorHalfWidth: 0.05,
+            crossingDirection: .either,
+            minLapIntervalSeconds: 2.0
+        )
+        var tracker = LineCrossingTracker()
+
+        // Frame 1: inside corridor on right side (x=0.53 -> signedDist = -0.03)
+        let step1 = tracker.process(detections: [makeDetection(car: car, x: 0.53, y: 0.5)], timestamp: 1.0, calibration: config)
+        #expect(step1.isEmpty)
+
+        // Frame 2: fast car already stepped just past corridor on left side (x=0.43 -> signedDist = +0.07 > 0.05)
+        let step2 = tracker.process(detections: [makeDetection(car: car, x: 0.43, y: 0.5)], timestamp: 1.033, calibration: config)
+        #expect(step2.count == 1)
+    }
 }

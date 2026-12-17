@@ -1,6 +1,3 @@
-// Copyright 2026 Alessio Argentino
-// SPDX-License-Identifier: Apache-2.0
-
 import Foundation
 
 public struct NormalizedPoint: Codable, Equatable, Sendable, Hashable {
@@ -36,11 +33,16 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
     public var crossingDirection: CrossingDirection
     public var minLapIntervalSeconds: Double
 
-    // Color detection tuning
+    // Color & Foreground detection tuning
     public var hueTolerance: Double
     public var saturationTolerance: Double
     public var valueTolerance: Double
     public var minBlobPixelCount: Int
+    public var useBackgroundSubtraction: Bool
+    public var backgroundSensitivity: Double
+    public var useVisualMLMatching: Bool
+    public var mlSimilarityWeight: Double
+    public var minMatchConfidence: Double
 
     // Micro-QR detection tuning
     public var qrUpscaleFactor: Double
@@ -52,10 +54,15 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         corridorHalfWidth: Double = 0.065,
         crossingDirection: CrossingDirection = .either,
         minLapIntervalSeconds: Double = 2.0,
-        hueTolerance: Double = 18.0,
-        saturationTolerance: Double = 0.35,
-        valueTolerance: Double = 0.42,
-        minBlobPixelCount: Int = 40,
+        hueTolerance: Double = 14.0,
+        saturationTolerance: Double = 0.36,
+        valueTolerance: Double = 0.44,
+        minBlobPixelCount: Int = 35,
+        useBackgroundSubtraction: Bool = true,
+        backgroundSensitivity: Double = 0.16,
+        useVisualMLMatching: Bool = false,
+        mlSimilarityWeight: Double = 0.50,
+        minMatchConfidence: Double = 0.35,
         qrUpscaleFactor: Double = 2.5,
         qrRequireFinishCorridor: Bool = true
     ) {
@@ -64,12 +71,45 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         self.corridorHalfWidth = min(0.25, max(0.015, corridorHalfWidth))
         self.crossingDirection = crossingDirection
         self.minLapIntervalSeconds = min(30.0, max(0.3, minLapIntervalSeconds))
-        self.hueTolerance = min(60.0, max(3.0, hueTolerance))
-        self.saturationTolerance = min(0.8, max(0.05, saturationTolerance))
-        self.valueTolerance = min(0.8, max(0.05, valueTolerance))
+        self.hueTolerance = min(65.0, max(3.0, hueTolerance))
+        self.saturationTolerance = min(0.9, max(0.05, saturationTolerance))
+        self.valueTolerance = min(0.9, max(0.05, valueTolerance))
         self.minBlobPixelCount = max(5, minBlobPixelCount)
+        self.useBackgroundSubtraction = useBackgroundSubtraction
+        self.backgroundSensitivity = min(0.5, max(0.05, backgroundSensitivity))
+        self.useVisualMLMatching = useVisualMLMatching
+        self.mlSimilarityWeight = min(1.0, max(0.0, mlSimilarityWeight))
+        self.minMatchConfidence = min(0.85, max(0.10, minMatchConfidence))
         self.qrUpscaleFactor = min(4.0, max(1.0, qrUpscaleFactor))
         self.qrRequireFinishCorridor = qrRequireFinishCorridor
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case finishLineStart, finishLineEnd, corridorHalfWidth, crossingDirection, minLapIntervalSeconds
+        case hueTolerance, saturationTolerance, valueTolerance, minBlobPixelCount
+        case useBackgroundSubtraction, backgroundSensitivity, useVisualMLMatching, mlSimilarityWeight, minMatchConfidence
+        case qrUpscaleFactor, qrRequireFinishCorridor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = CalibrationConfig()
+        finishLineStart = try c.decodeIfPresent(NormalizedPoint.self, forKey: .finishLineStart) ?? defaults.finishLineStart
+        finishLineEnd = try c.decodeIfPresent(NormalizedPoint.self, forKey: .finishLineEnd) ?? defaults.finishLineEnd
+        corridorHalfWidth = try c.decodeIfPresent(Double.self, forKey: .corridorHalfWidth) ?? defaults.corridorHalfWidth
+        crossingDirection = try c.decodeIfPresent(CrossingDirection.self, forKey: .crossingDirection) ?? defaults.crossingDirection
+        minLapIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .minLapIntervalSeconds) ?? defaults.minLapIntervalSeconds
+        hueTolerance = try c.decodeIfPresent(Double.self, forKey: .hueTolerance) ?? defaults.hueTolerance
+        saturationTolerance = try c.decodeIfPresent(Double.self, forKey: .saturationTolerance) ?? defaults.saturationTolerance
+        valueTolerance = try c.decodeIfPresent(Double.self, forKey: .valueTolerance) ?? defaults.valueTolerance
+        minBlobPixelCount = try c.decodeIfPresent(Int.self, forKey: .minBlobPixelCount) ?? defaults.minBlobPixelCount
+        useBackgroundSubtraction = try c.decodeIfPresent(Bool.self, forKey: .useBackgroundSubtraction) ?? defaults.useBackgroundSubtraction
+        backgroundSensitivity = try c.decodeIfPresent(Double.self, forKey: .backgroundSensitivity) ?? defaults.backgroundSensitivity
+        useVisualMLMatching = try c.decodeIfPresent(Bool.self, forKey: .useVisualMLMatching) ?? defaults.useVisualMLMatching
+        mlSimilarityWeight = try c.decodeIfPresent(Double.self, forKey: .mlSimilarityWeight) ?? defaults.mlSimilarityWeight
+        minMatchConfidence = try c.decodeIfPresent(Double.self, forKey: .minMatchConfidence) ?? defaults.minMatchConfidence
+        qrUpscaleFactor = try c.decodeIfPresent(Double.self, forKey: .qrUpscaleFactor) ?? defaults.qrUpscaleFactor
+        qrRequireFinishCorridor = try c.decodeIfPresent(Bool.self, forKey: .qrRequireFinishCorridor) ?? defaults.qrRequireFinishCorridor
     }
 
     public func geometry(for point: NormalizedPoint, segmentMargin: Double = 0.08) -> PointLineGeometry {

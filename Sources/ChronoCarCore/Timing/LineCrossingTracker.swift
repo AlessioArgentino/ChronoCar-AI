@@ -1,6 +1,3 @@
-// Copyright 2026 Alessio Argentino
-// SPDX-License-Identifier: Apache-2.0
-
 import Foundation
 
 public struct CrossingEvent: Equatable, Sendable {
@@ -46,24 +43,15 @@ public struct LineCrossingTracker: Sendable {
         calibration: CalibrationConfig
     ) -> [CrossingEvent] {
         var events: [CrossingEvent] = []
+        let trackingHalfWidth = calibration.corridorHalfWidth * 2.2
 
         for detection in detections {
-            let geom = calibration.geometry(for: detection.center)
-            guard geom.isInsideCorridor else {
-                // Keep track of approach side just outside the corridor if close enough
-                if abs(geom.signedDistance) <= calibration.corridorHalfWidth * 2.2,
-                   geom.projectionT >= -0.15 && geom.projectionT <= 1.15 {
-                    var state = states[detection.carId] ?? TrackedCarState(
-                        lastSignedDistance: geom.signedDistance,
-                        lastSeenTimestamp: timestamp,
-                        lastCrossingTimestamp: nil
-                    )
-                    state.lastSignedDistance = geom.signedDistance
-                    state.lastSeenTimestamp = timestamp
-                    states[detection.carId] = state
-                }
-                continue
-            }
+            let geom = calibration.geometry(for: detection.center, segmentMargin: 0.14)
+            let inTrackingZone = geom.projectionT >= -0.14
+                && geom.projectionT <= 1.14
+                && abs(geom.signedDistance) <= trackingHalfWidth
+
+            guard inTrackingZone else { continue }
 
             var state = states[detection.carId] ?? TrackedCarState(
                 lastSignedDistance: geom.signedDistance,
@@ -95,7 +83,7 @@ public struct LineCrossingTracker: Sendable {
                     case .either:
                         triggered = crossedForward || crossedReverse
                     }
-                } else {
+                } else if geom.isInsideCorridor {
                     // Single-frame fast pass directly through the central trigger strip
                     let centralBand = calibration.corridorHalfWidth * 0.45
                     if calibration.crossingDirection == .either && abs(geom.signedDistance) <= centralBand {

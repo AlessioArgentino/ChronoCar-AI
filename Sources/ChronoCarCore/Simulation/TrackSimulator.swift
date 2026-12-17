@@ -198,11 +198,22 @@ public final class TrackSimulator: @unchecked Sendable {
         ctx.strokePath()
         ctx.setLineDash(phase: 0, lengths: [])
 
-        // Cars.
-        for (idx, car) in cars.enumerated() where car.isEnabled {
-            let pos = position(at: time, carIndex: idx)
-            let heading = carHeading(carIndex: idx, at: time)
-            drawCar(ctx: ctx, car: car, center: canvas(pos), heading: heading, sticker: stickers[car.id])
+        // Cars bunch at the finish line when lap periods differ, so sprites overlap.
+        // Draw farther-from-finish-line cars first so the car closest to the line
+        // (i.e. the one crossing right now) ends up on top: its color blob and roof
+        // QR sticker stay fully visible to the detectors, while neighbors remain
+        // as visible slivers well above minBlobPixelCount. Each car's crossing is
+        // recorded at the instant it is closest to the line, which is exactly when
+        // it is drawn on top.
+        let drawOrder = cars.enumerated()
+            .filter { $0.element.isEnabled }
+            .map { idx, car in (idx: idx, car: car, dist: abs(position(at: time, carIndex: idx).x - geometry.centerX)) }
+            .sorted { $0.dist > $1.dist }
+
+        for entry in drawOrder {
+            let pos = position(at: time, carIndex: entry.idx)
+            let heading = carHeading(carIndex: entry.idx, at: time)
+            drawCar(ctx: ctx, car: entry.car, center: canvas(pos), heading: heading, sticker: stickers[entry.car.id])
         }
 
         // Subtle deterministic lighting variation (±4%, slow sinusoid).
