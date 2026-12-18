@@ -31,10 +31,21 @@ final class LapAnnouncer: NSObject, AVSpeechSynthesizerDelegate {
         synthesizer.delegate = self
     }
 
-    /// Queues the announcement for a completed lap.
-    func announce(lap: LapRecord, car: CarProfile?) {
+    /// Queues the announcement for a completed lap using the configured
+    /// verbosity and time precision.
+    func announce(
+        lap: LapRecord,
+        car: CarProfile?,
+        style: LapAnnouncementStyle = .compact,
+        timePrecision: LapAnnouncementTimePrecision = .tenths
+    ) {
         guard enabled else { return }
-        let text = LapAnnouncementComposer.announcement(for: lap, car: car)
+        let text = LapAnnouncementComposer.announcement(
+            for: lap,
+            car: car,
+            style: style,
+            precision: timePrecision
+        )
         guard !text.isEmpty else { return }
 
         let utterance = AVSpeechUtterance(string: text)

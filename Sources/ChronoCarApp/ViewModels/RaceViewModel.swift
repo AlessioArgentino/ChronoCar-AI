@@ -472,7 +472,12 @@ final class RaceViewModel: ObservableObject {
         if !newLaps.isEmpty {
             for lap in newLaps.reversed() {
                 let car = roster.first { $0.id == lap.carId }
-                announcer.announce(lap: lap, car: car)
+                announcer.announce(
+                    lap: lap,
+                    car: car,
+                    style: config.announcementStyle,
+                    timePrecision: config.announcementTimePrecision
+                )
             }
             announcedLapIDs.formUnion(newLaps.map(\.id))
             // Keep the bookkeeping bounded to the laps the engine still exposes.

@@ -42,6 +42,7 @@ struct MainWindow: View {
     @ObservedObject var viewModel: RaceViewModel
     @State private var section: AppSection = .live
     @State private var showGuideSheet = !OnboardingStore.isCompleted
+    @State private var showSettings = false
 
     init(viewModel: RaceViewModel) {
         self.viewModel = viewModel
@@ -73,14 +74,25 @@ struct MainWindow: View {
 
                 Spacer()
 
-                Button {
-                    showGuideSheet = true
-                } label: {
-                    Label("Guida rapida", systemImage: "wand.and.stars")
-                        .frame(maxWidth: .infinity)
+                VStack(spacing: 8) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Label("Impostazioni", systemImage: "gearshape")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        showGuideSheet = true
+                    } label: {
+                        Label("Guida rapida", systemImage: "wand.and.stars")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
                 .padding(12)
             }
             .navigationSplitViewColumnWidth(min: 195, ideal: 210)
@@ -104,6 +116,9 @@ struct MainWindow: View {
             OnboardingWizard(viewModel: viewModel, section: $section)
                 .frame(minWidth: 680, minHeight: 520)
                 .onDisappear { OnboardingStore.markCompleted() }
+        }
+        .sheet(isPresented: $showSettings) {
+            AppSettingsView(viewModel: viewModel)
         }
     }
 }

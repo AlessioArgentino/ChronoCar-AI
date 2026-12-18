@@ -251,6 +251,55 @@ struct RegressionTests {
         try? FileManager.default.removeItem(at: dir)
     }
 
+    @Test("Metallic grey car remains detected across highlights and shadows on a black track")
+    func metallicGreyCarOnBlackTrack() {
+        let greySamples: [HSVColor] = [0.18, 0.26, 0.36, 0.46, 0.56, 0.66, 0.76, 0.86, 0.94].map { value in
+            HSVColor(red: value, green: value * 0.99, blue: value * 1.02)
+        }
+        let profile = CarColorProfile(primarySamples: greySamples, secondarySamples: [], passes: 3)
+        let car = CarProfile(
+            carNumber: 2,
+            name: "Grigio Metallizzato",
+            driverName: "Pilota 2",
+            calibratedColor: HSVColor(red: 0.52, green: 0.515, blue: 0.54),
+            qrPayload: "C2",
+            isEnabled: true,
+            colorProfile: profile
+        )
+        let darkTrack = RGBColor(red: 0.015, green: 0.015, blue: 0.02)
+        var calibration = baseCalibration()
+        calibration.useBackgroundSubtraction = false
+        calibration.useVisualMLMatching = false
+        calibration.hueTolerance = 8.68
+        calibration.sensitivity = .prudent
+        calibration.minBlobCoverage = 0.45
+        calibration.minBlobPixelCount = 64
+
+        for shade in [0.22, 0.38, 0.52, 0.68, 0.85] {
+            let frame = renderScene(background: darkTrack, rects: [
+                (rect: CGRect(x: 0.40, y: 0.42, width: 0.14, height: 0.12),
+                 color: RGBColor(red: shade, green: shade * 0.99, blue: shade * 1.02))
+            ])
+            let result = ColorDetector.detect(in: frame, cars: [car], calibration: calibration)
+            #expect(result.detections.count == 1, "metallic grey shade \(shade) must be detected on a dark track")
+        }
+
+        // Specular gradient / highlights: adjacent panels with different brightness.
+        let gradientFrame = renderScene(background: darkTrack, rects: [
+            (rect: CGRect(x: 0.40, y: 0.42, width: 0.035, height: 0.12), color: RGBColor(red: 0.26, green: 0.26, blue: 0.28)),
+            (rect: CGRect(x: 0.435, y: 0.42, width: 0.035, height: 0.12), color: RGBColor(red: 0.46, green: 0.46, blue: 0.48)),
+            (rect: CGRect(x: 0.47, y: 0.42, width: 0.035, height: 0.12), color: RGBColor(red: 0.66, green: 0.66, blue: 0.68)),
+            (rect: CGRect(x: 0.505, y: 0.42, width: 0.035, height: 0.12), color: RGBColor(red: 0.86, green: 0.86, blue: 0.88))
+        ])
+        let gradientResult = ColorDetector.detect(in: gradientFrame, cars: [car], calibration: calibration)
+        #expect(gradientResult.detections.count == 1)
+
+        // The dark track alone must not be swallowed into a phantom grey blob.
+        let emptyTrack = renderScene(background: darkTrack, rects: [])
+        let emptyResult = ColorDetector.detect(in: emptyTrack, cars: [car], calibration: calibration)
+        #expect(emptyResult.detections.isEmpty)
+    }
+
     @Test("Achromatic cars (white, silver, black) are matched only by their own brightness")
     func achromaticCarsDistinguished() {
         let white = CarProfile(

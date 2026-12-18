@@ -29,7 +29,16 @@ private struct ColorTarget {
         self.lab = sample.lab
         self.chroma = sample.chromatic
         self.chromaMagnitude = sample.lab.chroma
-        self.isAchromatic = sample.lab.chroma < 12.0
+        self.isAchromatic = sample.lab.chroma < 16.0
+    }
+
+    /// Synthetic neutral target for covering an achromatic profile's measured
+    /// lightness range (metallic grey/silver highlights and shadows).
+    init(achromaticLightness lightness: Double) {
+        self.lab = LabColor(l: lightness, a: 0, b: 0)
+        self.chroma = LabColor(l: 100, a: 0, b: 0)
+        self.chromaMagnitude = 0
+        self.isAchromatic = true
     }
 }
 
@@ -58,7 +67,7 @@ private struct CarColorMatcher {
         threshold: Double
     ) {
         self.threshold = threshold
-        let gate = max(7.0, threshold * 0.34)
+        let gate = max(10.0, threshold * 0.34)
         self.achromaticGate = gate
         self.primary = Self.representativeTargets(
             fallback: primaryColor,
@@ -77,6 +86,7 @@ private struct CarColorMatcher {
             self.secondary = []
         }
     }
+
 
     func similarity(for sample: ColorSample) -> Double {
         var best = 0.0
@@ -107,6 +117,29 @@ private struct CarColorMatcher {
         let fallbackTarget = ColorTarget(hsv: fallback)
         guard samples.count > 1 else { return [fallbackTarget] }
 
+        if fallbackTarget.isAchromatic {
+            // Achromatic metallic paint spans a continuous lightness range.
+            // Cover it with evenly spaced neutral targets so narrow gates never
+            // leave mid-grey gaps (e.g. a grey car on a black track) and avoid
+            // over-widening one target into the black background.
+            var minL = fallbackTarget.lab.l
+            var maxL = fallbackTarget.lab.l
+            for hsv in samples {
+                let lab = ColorMath.sample(from: hsv).lab
+                guard lab.chroma <= 22.0 else { continue }
+                if lab.l < minL { minL = lab.l }
+                if lab.l > maxL { maxL = lab.l }
+            }
+            let span = maxL - minL
+            guard span > 0.5 else { return [fallbackTarget] }
+            let maxSpacing = max(1.0, achromaticGate * 1.2)
+            let count = min(8, max(2, Int(ceil(span / maxSpacing)) + 1))
+            return (0..<count).map { index in
+                let l = minL + span * Double(index) / Double(count - 1)
+                return ColorTarget(achromaticLightness: l)
+            }
+        }
+
         let candidates = [fallbackTarget] + samples.map { ColorTarget(hsv: $0) }
         let pool = samples.map { ColorMath.sample(from: $0) }
         let maxTargets = min(6, candidates.count)
@@ -114,12 +147,15 @@ private struct CarColorMatcher {
         var selected: [ColorTarget] = []
         var selectedIndices = Set<Int>()
         var bestSims = [Double](repeating: 0.0, count: pool.count)
+        var currentCovered = 0
         var currentTotal = 0.0
 
         for _ in 0..<maxTargets {
             var bestIndex: Int?
+            var bestCovered = currentCovered
             var bestTotal = currentTotal
             for (idx, candidate) in candidates.enumerated() where !selectedIndices.contains(idx) {
+                var covered = 0
                 var total = 0.0
                 for (i, sample) in pool.enumerated() {
                     let candidateSim = Self.score(
@@ -128,9 +164,14 @@ private struct CarColorMatcher {
                         threshold: threshold,
                         achromaticGate: achromaticGate
                     )
-                    total += max(bestSims[i], candidateSim)
+                    let best = max(bestSims[i], candidateSim)
+                    total += best
+                    if best > 0 { covered += 1 }
                 }
-                if total > bestTotal + 0.05 {
+                let improvesCoverage = covered > bestCovered
+                let sameCoverageWithGain = covered == bestCovered && total > bestTotal + 0.05
+                if improvesCoverage || sameCoverageWithGain {
+                    bestCovered = covered
                     bestTotal = total
                     bestIndex = idx
                 }
@@ -139,6 +180,7 @@ private struct CarColorMatcher {
             let chosen = candidates[idx]
             selected.append(chosen)
             selectedIndices.insert(idx)
+            currentCovered = bestCovered
             currentTotal = bestTotal
             for (i, sample) in pool.enumerated() {
                 let candidateSim = Self.score(

@@ -115,10 +115,83 @@ public enum LapAnnouncementComposer {
         }
     }
 
+    /// Standalone colour name (masculine, e.g. "rosso") for the concise
+    /// announcement that says just the car colour and time.
+    public static func standaloneColorName(for color: HSVColor) -> String {
+        if color.saturation < 0.12 {
+            if color.value > 0.85 { return "bianco" }
+            if color.value < 0.20 { return "nero" }
+            return "grigio"
+        }
+        switch color.hue {
+        case 0..<15, 345..<360: return "rosso"
+        case 15..<45: return "arancione"
+        case 45..<70: return "giallo"
+        case 70..<160: return "verde"
+        case 160..<200: return "azzurro"
+        case 200..<260: return "blu"
+        case 260..<320: return "viola"
+        default: return "rosa"
+        }
+    }
+
     // MARK: - Announcement
 
-    /// Full spoken sentence for a completed lap.
+    /// Short race-radio time: seconds only (even past a minute) and, unless
+    /// whole seconds were requested, the first decimal digit.
+    public static func spokenShortTime(
+        _ seconds: Double,
+        precision: LapAnnouncementTimePrecision
+    ) -> String {
+        switch precision {
+        case .full:
+            return spokenTime(seconds)
+        case .seconds:
+            let whole = max(0, Int(seconds.rounded()))
+            return whole == 1 ? "un secondo" : "\(italianNumber(whole)) secondi"
+        case .tenths:
+            let safeSeconds = max(0, seconds)
+            let totalTenths = Int((safeSeconds * 10.0 + 1e-9).rounded(.down))
+            let whole = totalTenths / 10
+            let tenth = totalTenths % 10
+            if tenth == 0 {
+                return whole == 1 ? "un secondo" : "\(italianNumber(whole)) secondi"
+            }
+            return "\(italianNumber(whole)) virgola \(italianNumber(tenth)) secondi"
+        }
+    }
+
+    /// Spoken sentence for a completed lap with configurable verbosity.
+    public static func announcement(
+        for lap: LapRecord,
+        car: CarProfile?,
+        style: LapAnnouncementStyle,
+        precision: LapAnnouncementTimePrecision = .tenths
+    ) -> String {
+        switch style {
+        case .compact:
+            let color = car.map { standaloneColorName(for: $0.calibratedColor) }
+                ?? "numero \(italianNumber(lap.carNumber))"
+            let time = spokenShortTime(lap.lapTime, precision: precision)
+            return "\(capitalizeFirst(color)), \(time)."
+        case .timeOnly:
+            let time = spokenShortTime(lap.lapTime, precision: precision)
+            return "\(capitalizeFirst(time))."
+        case .full:
+            return fullAnnouncement(for: lap, car: car, precision: precision)
+        }
+    }
+
+    /// Full spoken sentence for a completed lap (the original detailed style).
     public static func announcement(for lap: LapRecord, car: CarProfile?) -> String {
+        fullAnnouncement(for: lap, car: car, precision: .full)
+    }
+
+    private static func fullAnnouncement(
+        for lap: LapRecord,
+        car: CarProfile?,
+        precision: LapAnnouncementTimePrecision
+    ) -> String {
         let number = lap.carNumber
         let spokenNumber = italianNumber(number)
 
@@ -135,12 +208,18 @@ public enum LapAnnouncementComposer {
             identity = "Numero \(spokenNumber)"
         }
 
-        var sentence = "\(identity). Giro \(italianNumber(lap.lapNumber)): \(spokenTime(lap.lapTime))"
+        let time = spokenShortTime(lap.lapTime, precision: precision)
+        var sentence = "\(identity). Giro \(italianNumber(lap.lapNumber)): \(time)"
         if lap.isOverallBest {
             sentence += ". Nuovo miglior giro assoluto"
         } else if lap.isPersonalBest {
             sentence += ". Nuovo record personale"
         }
         return sentence + "."
+    }
+
+    private static func capitalizeFirst(_ text: String) -> String {
+        guard let first = text.first else { return text }
+        return String(first).uppercased() + text.dropFirst()
     }
 }

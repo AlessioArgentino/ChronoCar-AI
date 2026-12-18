@@ -57,6 +57,31 @@ struct ModelsTests {
         #expect(decoded == config)
     }
 
+    @Test("RaceConfig round-trips announcement settings and migrates legacy JSON")
+    func raceConfigAnnouncementSettingsRoundTripAndLegacyMigration() throws {
+        let config = RaceConfig(
+            mode: .officialRace,
+            targetLaps: 20,
+            sessionDurationSeconds: 120,
+            announcementStyle: .full,
+            announcementTimePrecision: .seconds
+        )
+        let data = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(RaceConfig.self, from: data)
+        #expect(decoded == config)
+
+        let legacy = """
+        {"mode":"officialRace","recognitionTechnology":"color","raceLimitType":"laps","targetLaps":20,"sessionDurationSeconds":90,"useCountdownLights":false,"audioCuesEnabled":true}
+        """
+        let migrated = try JSONDecoder().decode(RaceConfig.self, from: Data(legacy.utf8))
+        #expect(migrated.mode == .officialRace)
+        #expect(migrated.targetLaps == 20)
+        #expect(migrated.sessionDurationSeconds == 90)
+        #expect(!migrated.useCountdownLights)
+        #expect(migrated.announcementStyle == .compact)
+        #expect(migrated.announcementTimePrecision == .tenths)
+    }
+
     @Test("FinishLine geometry computes signed distance and projection along segment")
     func finishLineSignedDistanceAndProjection() {
         // Vertical line at x = 0.5 from y = 0.2 to y = 0.8 (A=(0.5,0.2) -> B=(0.5,0.8))
