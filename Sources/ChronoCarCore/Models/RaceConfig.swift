@@ -70,8 +70,12 @@ public enum QRCodeFormat: String, Codable, CaseIterable, Sendable, Identifiable 
 
 /// How much information the spoken lap announcement contains.
 public enum LapAnnouncementStyle: String, Codable, CaseIterable, Sendable, Identifiable {
-    /// Just the car colour followed by the lap time (the concise default).
+    /// Driver name followed by the lap time (the concise default).
+    /// The raw value stays `compact` so existing persisted configurations
+    /// automatically switch to the new short driver+time announcement.
     case compact
+    /// Car colour followed by the lap time.
+    case colorAndTime
     /// Only the lap time, without identifying the car.
     case timeOnly
     /// Car, driver, lap number, time and record notes.
@@ -81,7 +85,8 @@ public enum LapAnnouncementStyle: String, Codable, CaseIterable, Sendable, Ident
 
     public var displayName: String {
         switch self {
-        case .compact: return "Compatto (colore + tempo)"
+        case .compact: return "Compatto (pilota + tempo)"
+        case .colorAndTime: return "Colore + tempo"
         case .timeOnly: return "Solo tempo"
         case .full: return "Completo (pilota, giro, record)"
         }

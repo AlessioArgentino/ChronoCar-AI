@@ -170,6 +170,10 @@ public enum LapAnnouncementComposer {
     ) -> String {
         switch style {
         case .compact:
+            let identity = driverIdentity(for: lap, car: car)
+            let time = spokenShortTime(lap.lapTime, precision: precision)
+            return "\(capitalizeFirst(identity)), \(time)."
+        case .colorAndTime:
             let color = car.map { standaloneColorName(for: $0.calibratedColor) }
                 ?? "numero \(italianNumber(lap.carNumber))"
             let time = spokenShortTime(lap.lapTime, precision: precision)
@@ -180,6 +184,19 @@ public enum LapAnnouncementComposer {
         case .full:
             return fullAnnouncement(for: lap, car: car, precision: precision)
         }
+    }
+
+    /// Driver name when available, otherwise the car colour or number. Used by
+    /// the concise driver+time announcement.
+    private static func driverIdentity(for lap: LapRecord, car: CarProfile?) -> String {
+        let driver = car?.driverName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !driver.isEmpty {
+            return driver
+        }
+        if let car {
+            return standaloneColorName(for: car.calibratedColor)
+        }
+        return "numero \(italianNumber(lap.carNumber))"
     }
 
     /// Full spoken sentence for a completed lap (the original detailed style).

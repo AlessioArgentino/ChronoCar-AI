@@ -65,13 +65,13 @@ struct AppSettingsView: View {
             }
 
             HStack {
-                Button("Ripristina compatto") {
+                Button("Ripristina predefinito") {
                     viewModel.config.announcementStyle = .compact
                     viewModel.config.announcementTimePrecision = .tenths
                     viewModel.saveRaceConfig()
                 }
                 Spacer()
-                Text("Le modifiche vengono salvate automaticamente.")
+                Text("Predefinito: nome pilota e tempo. Le modifiche vengono salvate automaticamente.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

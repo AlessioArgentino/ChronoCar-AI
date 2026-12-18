@@ -118,14 +118,32 @@ struct LapAnnouncementComposerTests {
         #expect(text.hasPrefix("Numero uno. Giro due:"))
     }
 
-    @Test("Compact announcement says only the car colour and short time")
-    func compactAnnouncementSaysColourAndTimeOnly() {
+    @Test("Compact announcement says only the driver name and short time")
+    func compactAnnouncementSaysDriverAndTimeOnly() {
         let car = makeCar(number: 1, driver: "Mario Rossi")
         let lap = makeLap(car: car, lapNumber: 2, lapTime: 5.312, personalBest: true, overallBest: true)
         let text = LapAnnouncementComposer.announcement(
             for: lap,
             car: car,
             style: .compact,
+            precision: .tenths
+        )
+
+        #expect(text == "Mario Rossi, cinque virgola tre secondi.")
+        #expect(!text.contains("Rosso"))
+        #expect(!text.contains("Numero"))
+        #expect(!text.contains("Giro"))
+        #expect(!text.contains("record"))
+    }
+
+    @Test("Colour and time announcement remains available as an option")
+    func colourAndTimeAnnouncement() {
+        let car = makeCar(number: 1, driver: "Mario Rossi")
+        let lap = makeLap(car: car, lapNumber: 2, lapTime: 5.312, personalBest: true, overallBest: true)
+        let text = LapAnnouncementComposer.announcement(
+            for: lap,
+            car: car,
+            style: .colorAndTime,
             precision: .tenths
         )
 

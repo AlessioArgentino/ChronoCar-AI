@@ -57,6 +57,15 @@ struct ModelsTests {
         #expect(decoded == config)
     }
 
+    @Test("RaceConfig notification and time precision defaults stay concise")
+    func raceConfigAnnouncementDefaults() {
+        let config = RaceConfig()
+        #expect(config.audioCuesEnabled)
+        #expect(config.announcementStyle == .compact)
+        #expect(config.announcementTimePrecision == .tenths)
+        #expect(LapAnnouncementStyle.compact.displayName.contains("pilota"))
+    }
+
     @Test("RaceConfig round-trips announcement settings and migrates legacy JSON")
     func raceConfigAnnouncementSettingsRoundTripAndLegacyMigration() throws {
         let config = RaceConfig(
