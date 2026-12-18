@@ -4,23 +4,32 @@
 import Foundation
 
 public enum RecognitionTechnology: String, Codable, CaseIterable, Sendable, Identifiable {
+    /// Colour-based car detection. The removed Micro QR technology was dropped
+    /// because motion blur made the sticker unreliable to decode; detection is
+    /// now motion-gated colour matching only.
     case color
-    case microQR
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
         case .color: return "Colore Auto"
-        case .microQR: return "Micro QR Code"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .color: return "Setup rapido tramite colore calibrato della carrozzeria"
-        case .microQR: return "Massima precisione 1:43 con tag Micro QR sul tetto"
+        case .color: return "Rilevamento tramite movimento e colore calibrato della carrozzeria"
         }
+    }
+
+    /// Older persisted configurations may still contain the removed `microQR`
+    /// technology: it transparently migrates to colour detection instead of
+    /// failing to decode.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = RecognitionTechnology(rawValue: raw) ?? .color
     }
 }
 

@@ -7,7 +7,7 @@ import Testing
 @testable import ChronoCarCore
 
 /// Drives synthetic 60 fps track frames through the real FrameProcessor -> tracker -> RaceEngine
-/// pipeline in both recognition modes and asserts exact lap counts and ordering.
+/// pipeline in color mode and asserts exact lap counts and ordering.
 @Suite("End-to-End Track Simulation")
 struct EndToEndSimulationTests {
     private static let frameRate = 60.0
@@ -80,7 +80,7 @@ struct EndToEndSimulationTests {
         #expect(snapshot.status == .running)
     }
 
-    @Test("MicroQR mode E2E: Vision decodes simulated roof stickers and counts exact laps")
+    @Test("Color mode E2E with roof stickers: standings order and best-lap technology are recorded")
     func microQREndToEnd() throws {
         let roster = CarProfile.defaultRoster(activeCount: 6)
         let sim = TrackSimulator(cars: roster)
@@ -88,12 +88,12 @@ struct EndToEndSimulationTests {
         var processor = FrameProcessor()
         let engine = RaceEngine(
             cars: roster,
-            config: RaceConfig(mode: .qualifying, recognitionTechnology: .microQR, sessionDurationSeconds: 60)
+            config: RaceConfig(mode: .qualifying, recognitionTechnology: .color, sessionDurationSeconds: 60)
         )
         engine.startSession(at: 0)
 
         let crossings = runSimulation(
-            technology: .microQR,
+            technology: .color,
             until: Self.totalTime,
             processor: &processor,
             engine: engine,
@@ -107,10 +107,10 @@ struct EndToEndSimulationTests {
         let snapshot = engine.snapshot
         #expect(snapshot.standings.map(\.car.carNumber) == [1, 2, 3, 4, 5, 6])
         #expect(snapshot.overallBestLap?.carNumber == 1)
-        #expect(snapshot.overallBestLap?.technology == .microQR)
+        #expect(snapshot.overallBestLap?.technology == .color)
     }
 
-    @Test("Hot-switch color to microQR mid-session preserves roster, laps and timing")
+    @Test("Technology switch mid-session preserves roster, laps and timing")
     func hotSwitchMidSessionPreservesLaps() throws {
         let roster = CarProfile.defaultRoster(activeCount: 6)
         let sim = TrackSimulator(cars: roster)
@@ -131,9 +131,9 @@ struct EndToEndSimulationTests {
         )
         let lapsBefore = engine.snapshot.standings.reduce(0) { $0 + $1.completedLaps }
 
-        engine.setRecognitionTechnology(.microQR)
+        engine.setRecognitionTechnology(.color)
         let phase2 = runSimulation(
-            technology: .microQR,
+            technology: .color,
             until: Self.totalTime,
             processor: &processor,
             engine: engine,
@@ -141,11 +141,11 @@ struct EndToEndSimulationTests {
         )
 
         let snapshot = engine.snapshot
-        #expect(snapshot.technology == .microQR)
+        #expect(snapshot.technology == .color)
         #expect(snapshot.status == .running)
         let lapsAfter = snapshot.standings.reduce(0) { $0 + $1.completedLaps }
-        #expect(lapsAfter >= lapsBefore, "laps must never reset on hot-switch")
-        #expect(phase2.values.reduce(0, +) > 0, "microQR phase must keep detecting crossings")
+        #expect(lapsAfter >= lapsBefore, "laps must never reset on technology switch")
+        #expect(phase2.values.reduce(0, +) > 0, "the second phase must keep detecting crossings")
         #expect(phase1.values.reduce(0, +) > 0)
     }
 

@@ -170,44 +170,26 @@ struct RegressionTests {
         #expect(crossings == 0, "a static object must never trigger a lap")
     }
 
-    @Test("Background reference suppresses painted track patches even under exposure shift")
-    func backgroundReferenceSuppressesPaintedPatchesUnderExposureShift() {
+    @Test("Exposure shift keeps both cars detected without any background reference")
+    func exposureShiftKeepsCarsDetected() {
         let redCar = CarProfile.defaultRoster()[0]
         let blueCar = CarProfile.defaultRoster()[1]
         let kerb = redCar.calibratedColor.rgbComponents
         let blue = blueCar.calibratedColor.rgbComponents
 
-        let emptyScene = renderScene(rects: [
-            (rect: CGRect(x: 0.445, y: 0.46, width: 0.055, height: 0.08), color: kerb)
-        ])
-        let background = PixelFrame(cgImage: emptyScene)
-
-        // Same empty track + a real blue car, all brighter by ~18%.
+        // Track with a painted kerb patch + a real blue car, all brighter by ~18%.
         let shiftedFrame = renderScene(brightness: 1.18, rects: [
             (rect: CGRect(x: 0.445, y: 0.46, width: 0.055, height: 0.08), color: kerb),
             (rect: CGRect(x: 0.54, y: 0.42, width: 0.09, height: 0.09), color: blue)
         ])
         let calibration = baseCalibration()
 
-        let withoutBackground = ColorDetector.detect(
+        let result = ColorDetector.detect(
             in: shiftedFrame,
             cars: [redCar, blueCar],
             calibration: calibration
         )
-        #expect(Set(withoutBackground.detections.map(\.carNumber)) == Set([1, 2]))
-
-        let withBackground = ColorDetector.detect(
-            in: PixelFrame(cgImage: shiftedFrame),
-            timestamp: 1.0,
-            cars: [redCar, blueCar],
-            calibration: calibration,
-            includeDebugMask: true,
-            backgroundFrame: background
-        )
-        #expect(Set(withBackground.detections.map(\.carNumber)) == Set([2]))
-        #expect((withBackground.backgroundSuppressedRatio ?? 0) > 0.05)
-        #expect(withBackground.debugMaskImage != nil)
-        #expect((withBackground.debugMaskImage?.width ?? Int.max) <= 320)
+        #expect(Set(result.detections.map(\.carNumber)) == Set([1, 2]))
     }
 
     @Test("Median frame from a burst removes moving cars and persistence round-trips the background")
@@ -268,7 +250,6 @@ struct RegressionTests {
         )
         let darkTrack = RGBColor(red: 0.015, green: 0.015, blue: 0.02)
         var calibration = baseCalibration()
-        calibration.useBackgroundSubtraction = false
         calibration.useVisualMLMatching = false
         calibration.hueTolerance = 8.68
         calibration.sensitivity = .prudent
@@ -368,7 +349,6 @@ struct RegressionTests {
         ])
 
         var calibration = baseCalibration()
-        calibration.useBackgroundSubtraction = false
         calibration.useVisualMLMatching = false
         let colorOnly = ColorDetector.detect(in: lookalikeFrame, cars: [patternedCar], calibration: calibration)
         #expect(colorOnly.detections.count == 1, "without visual matching the colour lookalike is detected")
@@ -405,7 +385,6 @@ struct RegressionTests {
         #expect(VisualCarMatcher.bestSimilarity(candidate: firstReference, referenceSamplesData: references) > 0.8)
 
         // Black-and-white checker foreground: has no red pixels, only visual proposals could fire.
-        let background = PixelFrame(cgImage: renderScene(width: 640, height: 360))
         var checkerRects: [SceneRect] = []
         for row in 0..<8 {
             for col in 0..<8 where (row + col) % 2 == 0 {
@@ -432,13 +411,11 @@ struct RegressionTests {
         )
         var calibration = baseCalibration()
         calibration.useVisualMLMatching = true
-        calibration.useBackgroundSubtraction = true
         let result = ColorDetector.detect(
             in: PixelFrame(cgImage: checkerFrame),
             timestamp: 1.0,
             cars: [phantomCar],
-            calibration: calibration,
-            backgroundFrame: background
+            calibration: calibration
         )
         #expect(result.detections.isEmpty, "a black-and-white foreground blob must never become the red car")
     }
@@ -447,7 +424,6 @@ struct RegressionTests {
     func multiSampleProfileCoversBodyShades() throws {
         let (car, samples) = calibratedRedCar()
         var calibration = baseCalibration()
-        calibration.useBackgroundSubtraction = false
         calibration.useVisualMLMatching = false
         calibration.hueTolerance = 8.68
         calibration.sensitivity = .prudent
@@ -477,7 +453,6 @@ struct RegressionTests {
         ])
 
         var calibration = baseCalibration()
-        calibration.useBackgroundSubtraction = false
         calibration.useVisualMLMatching = true
         calibration.hueTolerance = 8.68
         calibration.sensitivity = .prudent
@@ -500,7 +475,6 @@ struct RegressionTests {
             (rect: CGRect(x: 0.40, y: 0.44, width: 0.10, height: 0.12), color: red.rgbComponents)
         ])
         var calibration = baseCalibration()
-        calibration.useBackgroundSubtraction = false
         calibration.useVisualMLMatching = false
         calibration.minMatchConfidence = 0.50
         calibration.staticObjectSeconds = 0.5
@@ -535,7 +509,6 @@ struct RegressionTests {
         calibration.finishLineStart = NormalizedPoint(x: 0.50, y: 0.20)
         calibration.finishLineEnd = NormalizedPoint(x: 0.50, y: 0.80)
         calibration.corridorHalfWidth = 0.10
-        calibration.useBackgroundSubtraction = false
         calibration.useVisualMLMatching = false
         calibration.hueTolerance = 8.68
         calibration.sensitivity = .prudent
@@ -590,7 +563,6 @@ struct RegressionTests {
         )
         var calibration = baseCalibration()
         calibration.useVisualMLMatching = false
-        calibration.useBackgroundSubtraction = false
 
         let rim = HSVColor(hue: 11, saturation: 0.805, value: 0.75)
         let distance = ColorMath.chromaticDistance(
@@ -660,7 +632,6 @@ struct RegressionTests {
         )
 
         var calibration = baseCalibration()
-        calibration.useBackgroundSubtraction = false
         calibration.useVisualMLMatching = true
         calibration.hueTolerance = 8.68
         calibration.sensitivity = .prudent

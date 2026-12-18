@@ -246,10 +246,37 @@ private struct ExcludedColorMatcher {
     }
 }
 
-private struct GridCell {
+/// Per-cell aggregation of moving corridor pixels captured during the motion
+/// pre-pass. The colour sums feed the mean-colour classification fallback, while
+/// the per-car vote counts/scores carry one nearest-colour vote per moving pixel.
+private struct MotionCellStat {
     var count = 0
     var sumX = 0
     var sumY = 0
+    var sumR = 0.0
+    var sumG = 0.0
+    var sumB = 0.0
+    var minX = Int.max
+    var maxX = Int.min
+    var minY = Int.max
+    var maxY = Int.min
+    var carCounts: [Int]
+    var carScores: [Double]
+
+    init(carCount: Int) {
+        self.carCounts = [Int](repeating: 0, count: carCount)
+        self.carScores = [Double](repeating: 0, count: carCount)
+    }
+}
+
+/// A connected motion-only blob, classified as a whole by nearest colour.
+private struct MotionCluster {
+    var count = 0
+    var sumX = 0
+    var sumY = 0
+    var sumR = 0.0
+    var sumG = 0.0
+    var sumB = 0.0
     var minX = Int.max
     var maxX = Int.min
     var minY = Int.max
@@ -481,16 +508,14 @@ public enum ColorDetector {
         in cgImage: CGImage,
         cars: [CarProfile],
         calibration: CalibrationConfig,
-        includeDebugMask: Bool = false,
-        backgroundFrame: PixelFrame? = nil
+        includeDebugMask: Bool = false
     ) -> FrameAnalysisResult {
         detect(
             in: PixelFrame(cgImage: cgImage),
             timestamp: 0,
             cars: cars,
             calibration: calibration,
-            includeDebugMask: includeDebugMask,
-            backgroundFrame: backgroundFrame
+            includeDebugMask: includeDebugMask
         )
     }
 
@@ -500,7 +525,6 @@ public enum ColorDetector {
         cars: [CarProfile],
         calibration: CalibrationConfig,
         includeDebugMask: Bool = false,
-        backgroundFrame: PixelFrame? = nil,
         highlightCarNumber: Int? = nil,
         motionReference: PixelFrame? = nil
     ) -> FrameAnalysisResult {
@@ -560,9 +584,11 @@ public enum ColorDetector {
         )
 
         // Motion gating: difference the frame against a recent baseline frame.
-        // Only pixels that changed (moving) plus colour-matched pixels feed the
-        // detector, so static objects never register. A nil reference (cold start)
-        // disables gating for that frame.
+        // Moving pixels feed the detector, so static objects never register.
+        // Whole moving blobs are additionally classified by nearest colour after
+        // the scan (motion-first classification), which keeps dark/achromatic
+        // cars readable without any captured background reference. A nil
+        // reference (cold start) disables gating for that frame.
         let motionGating = motionReference != nil
             && motionReference!.width == frame.width
             && motionReference!.height == frame.height
@@ -570,6 +596,8 @@ public enum ColorDetector {
         let motionThreshold = motionGating
             ? Self.estimateMotionThreshold(frame: frame, reference: motionReference!)
             : 0.0
+
+        let carCount = enabledCars.count
 
         let stride = max(1, frame.width / 320)
         let effectiveMinBlobPixels = max(6, calibration.minBlobPixelCount / (stride * stride))
@@ -587,24 +615,9 @@ public enum ColorDetector {
         let len = sqrt(lenSq)
 
         let useML = calibration.useVisualMLMatching && enabledCars.contains(where: \.hasVisualModel)
-        let hasValidBG = calibration.useBackgroundSubtraction
-            && backgroundFrame != nil
-            && backgroundFrame!.width > 0
-            && backgroundFrame!.height > 0
-        let collectForegroundForML = hasValidBG && useML
-
-        var bgGain = 1.0
-        if hasValidBG, let bg = backgroundFrame {
-            bgGain = estimateGain(frame: frame, background: bg, calibration: calibration)
-        }
-        var bgXMap: [Int] = []
-        var bgYMap: [Int] = []
-        if hasValidBG, let bg = backgroundFrame {
-            let bgW = bg.width
-            let bgH = bg.height
-            bgXMap = (0..<frame.width).map { min(bgW - 1, ($0 * bgW) / frame.width) }
-            bgYMap = (0..<frame.height).map { min(bgH - 1, ($0 * bgH) / frame.height) }
-        }
+        // Foreground/ML proposals run on moving pixels only; the captured
+        // background reference no longer feeds the detector.
+        let collectForegroundForML = motionGating && useML
 
         // The debug/highlight mask is displayed scaled over the preview, so a
         // ~320px-wide mask is plenty and avoids allocating/drawing a full 1080p frame.
@@ -615,9 +628,14 @@ public enum ColorDetector {
             : nil
 
         // Pre-pass: mark sampled corridor pixels that changed against the baseline
-        // frame ("moving"). Keyed by full-resolution coordinate so the main scan can
-        // gate each colour-matched pixel by whether it belongs to a moving object.
+        // frame ("moving"). The full-resolution mask gates the per-car colour scan
+        // below. Each moving pixel additionally casts one nearest-colour vote for
+        // the enabled car whose matcher is closest, aggregated per grid cell; whole
+        // motion blobs are then classified by those votes (motion-first
+        // classification), which keeps dark/achromatic cars readable without any
+        // captured background reference.
         var motionMask = Set<Int>()
+        var motionCells: [Int: MotionCellStat] = [:]
         if motionGating, let ref = motionReference {
             ref.withUnsafeBytes { refPtr, refBpr, refIsBGRA in
                 frame.withUnsafeBytes { ptr, bpr, isBGRA in
@@ -632,6 +650,33 @@ public enum ColorDetector {
                             let diff = max(abs(r - rr), max(abs(g - rg), abs(b - rb)))
                             if diff > motionThreshold {
                                 motionMask.insert(x + y * frame.width)
+                                let key = (y / cellSize) * gridCols + (x / cellSize)
+                                var stat = motionCells[key] ?? MotionCellStat(carCount: carCount)
+                                stat.count += 1
+                                stat.sumX += x
+                                stat.sumY += y
+                                stat.sumR += r
+                                stat.sumG += g
+                                stat.sumB += b
+                                if x < stat.minX { stat.minX = x }
+                                if x > stat.maxX { stat.maxX = x }
+                                if y < stat.minY { stat.minY = y }
+                                if y > stat.maxY { stat.maxY = y }
+                                let sample = ColorMath.sample(red: r, green: g, blue: b)
+                                var bestSim = 0.0
+                                var bestIdx = -1
+                                for idx in matchers.indices {
+                                    let sim = matchers[idx].similarity(for: sample)
+                                    if sim > bestSim {
+                                        bestSim = sim
+                                        bestIdx = idx
+                                    }
+                                }
+                                if bestIdx >= 0 {
+                                    stat.carCounts[bestIdx] += 1
+                                    stat.carScores[bestIdx] += bestSim
+                                }
+                                motionCells[key] = stat
                             }
                             x += stride
                         }
@@ -641,11 +686,8 @@ public enum ColorDetector {
             }
         }
 
-        var corridorPixels = 0
-        var bgSuppressedPixels = 0
         var perCarCells = [[Int: CarCellStat]](repeating: [:], count: enabledCars.count)
         let gridCount = gridCols * gridRows
-        let carCount = enabledCars.count
         var fgCounts = collectForegroundForML ? [Int](repeating: 0, count: gridCount) : []
         var fgSumX = collectForegroundForML ? [Int](repeating: 0, count: gridCount) : []
         var fgSumY = collectForegroundForML ? [Int](repeating: 0, count: gridCount) : []
@@ -658,15 +700,13 @@ public enum ColorDetector {
         var sims = [Double](repeating: 0.0, count: enabledCars.count)
 
         let scanPixels: (
-            _ ptr: UnsafePointer<UInt8>, _ bpr: Int, _ isBGRA: Bool,
-            _ bgPtr: UnsafePointer<UInt8>?, _ bgBpr: Int, _ bgIsBGRA: Bool
-        ) -> Void = { ptr, bpr, isBGRA, bgPtr, bgBpr, bgIsBGRA in
+            _ ptr: UnsafePointer<UInt8>, _ bpr: Int, _ isBGRA: Bool
+        ) -> Void = { ptr, bpr, isBGRA in
             var y = minY
             while y <= maxY {
                 let ny = (Double(y) + 0.5) / hDouble
                 let py = ny - ay
                 let row = ptr + y * bpr
-                let bgRow = bgPtr.map { $0 + bgYMap[y] * bgBpr }
                 let maskRow = (y / stride) * maskWidth
                 var x = minX
                 while x <= maxX {
@@ -676,34 +716,8 @@ public enum ColorDetector {
                     if t >= -0.10 && t <= 1.10 {
                         let dist = abs((-dy * px + dx * py) / len)
                         if dist <= trackingHalfWidth {
-                            corridorPixels += 1
                             let off = x * 4
                             let (r, g, b) = readRGB(row: row, off: off, isBGRA: isBGRA)
-
-                            var suppressed = false
-                            if let bgRow {
-                                let bx = bgXMap[x]
-                                let (br, bgc, bb) = readRGB(row: bgRow, off: bx * 4, isBGRA: bgIsBGRA)
-                                suppressed = isBackgroundLike(
-                                    r: r, g: g, b: b,
-                                    br: br, bg: bgc, bb: bb,
-                                    gain: bgGain,
-                                    sensitivity: calibration.backgroundSensitivity
-                                )
-                            }
-                            if suppressed {
-                                bgSuppressedPixels += 1
-                                if maskBuffer != nil {
-                                    let mOff = (maskRow + x / stride) * 4
-                                    maskBuffer![mOff] = 35
-                                    maskBuffer![mOff + 1] = 80
-                                    maskBuffer![mOff + 2] = 190
-                                    maskBuffer![mOff + 3] = 70
-                                }
-                                x += stride
-                                continue
-                            }
-
                             let sample = ColorMath.sample(red: r, green: g, blue: b)
 
                             if let excludedMatcher, excludedMatcher.matches(sample) {
@@ -749,7 +763,7 @@ public enum ColorDetector {
                                 }
                             }
 
-                            if collectForegroundForML {
+                            if collectForegroundForML, pixelMoving {
                                 fgCounts[key] += 1
                                 fgSumX[key] += x
                                 fgSumY[key] += y
@@ -798,16 +812,8 @@ public enum ColorDetector {
             }
         }
 
-        if hasValidBG, let bg = backgroundFrame {
-            bg.withUnsafeBytes { bgPtr, bgBpr, bgIsBGRA in
-                frame.withUnsafeBytes { ptr, bpr, isBGRA in
-                    scanPixels(ptr, bpr, isBGRA, bgPtr, bgBpr, bgIsBGRA)
-                }
-            }
-        } else {
-            frame.withUnsafeBytes { ptr, bpr, isBGRA in
-                scanPixels(ptr, bpr, isBGRA, nil, 0, false)
-            }
+        frame.withUnsafeBytes { ptr, bpr, isBGRA in
+            scanPixels(ptr, bpr, isBGRA)
         }
 
         // MARK: - Per-car colour blob construction
@@ -1019,6 +1025,84 @@ public enum ColorDetector {
         var candidates: [DetectionCandidate] = []
         candidates.reserveCapacity(allClusters.count)
 
+        // MARK: - Motion-first classification
+
+        // Whole moving blobs are classified as a unit by the nearest colour among
+        // the enabled cars. Per-pixel votes (cast in the motion pre-pass) keep the
+        // classification robust to roof stickers or partial body coverage; the
+        // blob mean colour is a fallback for blobs whose pixels match no enabled
+        // car. These candidates merge with the per-car colour candidates below and
+        // are deduplicated by the acceptance loop, so dark or achromatic cars stay
+        // readable without any captured background reference.
+        if motionGating, !motionCells.isEmpty {
+            let rawMotion = Self.buildMotionClusters(
+                cells: motionCells,
+                carCount: carCount,
+                gridCols: gridCols,
+                gridRows: gridRows
+            )
+            let mergedMotion = Self.mergeMotionClusters(rawMotion, maxGap: mergeGapPx)
+            for cluster in mergedMotion {
+                guard cluster.count >= effectiveMinBlobPixels else { continue }
+                let box = makeBox(cluster.minX, cluster.maxX, cluster.minY, cluster.maxY)
+                let area = box.width * box.height
+                let aspectLong = max(box.width / max(box.height, 1e-6), box.height / max(box.width, 1e-6))
+                let sampledCols = Double(max(1, (cluster.maxX - cluster.minX + 1 + stride - 1) / stride))
+                let sampledRows = Double(max(1, (cluster.maxY - cluster.minY + 1 + stride - 1) / stride))
+                let fill = Double(cluster.count) / max(1.0, sampledCols * sampledRows)
+                guard area >= 0.00025, area <= 0.35 else { continue }
+                guard aspectLong >= 1.0, aspectLong <= 8.0 else { continue }
+                guard fill >= 0.05 else { continue }
+
+                // Nearest-colour assignment: per-pixel votes first, blob mean
+                // colour as fallback when no pixel matched an enabled car.
+                var bestIdx = -1
+                var bestVotes = 0
+                for idx in 0..<carCount where cluster.carCounts[idx] > bestVotes {
+                    bestVotes = cluster.carCounts[idx]
+                    bestIdx = idx
+                }
+                let score: Double
+                let colorScore: Double
+                if bestIdx >= 0 {
+                    colorScore = cluster.carScores[bestIdx] / Double(max(1, bestVotes))
+                    score = colorScore
+                } else {
+                    let avgR = cluster.sumR / Double(max(1, cluster.count))
+                    let avgG = cluster.sumG / Double(max(1, cluster.count))
+                    let avgB = cluster.sumB / Double(max(1, cluster.count))
+                    let meanSample = ColorMath.sample(red: avgR, green: avgG, blue: avgB)
+                    var meanSim = 0.0
+                    var meanIdx = -1
+                    for idx in matchers.indices {
+                        let sim = matchers[idx].similarity(for: meanSample)
+                        if sim > meanSim {
+                            meanSim = sim
+                            meanIdx = idx
+                        }
+                    }
+                    guard meanIdx >= 0 else { continue }
+                    bestIdx = meanIdx
+                    colorScore = meanSim
+                    score = meanSim
+                }
+                guard score >= calibration.minMatchConfidence else { continue }
+                let center = NormalizedPoint(
+                    x: (Double(cluster.sumX) / Double(max(1, cluster.count)) + 0.5) / wDouble,
+                    y: (Double(cluster.sumY) / Double(max(1, cluster.count)) + 0.5) / hDouble
+                )
+                candidates.append(DetectionCandidate(
+                    carIdx: bestIdx,
+                    score: score,
+                    colorScore: colorScore,
+                    visualScore: nil,
+                    box: box,
+                    center: center,
+                    pixelCount: cluster.count
+                ))
+            }
+        }
+
         for cluster in allClusters {
             let carIdx = cluster.carIdx
             let car = enabledCars[carIdx]
@@ -1212,9 +1296,7 @@ public enum ColorDetector {
         }
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startClock) * 1000.0
-        let suppressedRatio: Double? = hasValidBG
-            ? Double(bgSuppressedPixels) / Double(max(1, corridorPixels))
-            : nil
+        let suppressedRatio: Double? = nil
         return FrameAnalysisResult(
             timestamp: timestamp,
             technology: .color,
@@ -1289,6 +1371,130 @@ public enum ColorDetector {
         return clusters
     }
 
+    // MARK: - Motion clustering (motion-first classification)
+
+    /// Flood-fills the aggregated motion cells into connected motion-only blobs.
+    /// Connectivity mirrors the per-car clustering (one-cell ring neighbourhood).
+    private static func buildMotionClusters(
+        cells: [Int: MotionCellStat],
+        carCount: Int,
+        gridCols: Int,
+        gridRows: Int
+    ) -> [MotionCluster] {
+        var visited = Set<Int>()
+        var clusters: [MotionCluster] = []
+        for start in cells.keys.sorted() where !visited.contains(start) {
+            var queue = [start]
+            visited.insert(start)
+            var qIdx = 0
+            var acc = MotionCluster(carCount: carCount)
+            while qIdx < queue.count {
+                let key = queue[qIdx]
+                qIdx += 1
+                guard let stat = cells[key] else { continue }
+                acc.count += stat.count
+                acc.sumX += stat.sumX
+                acc.sumY += stat.sumY
+                acc.sumR += stat.sumR
+                acc.sumG += stat.sumG
+                acc.sumB += stat.sumB
+                if stat.minX < acc.minX { acc.minX = stat.minX }
+                if stat.maxX > acc.maxX { acc.maxX = stat.maxX }
+                if stat.minY < acc.minY { acc.minY = stat.minY }
+                if stat.maxY > acc.maxY { acc.maxY = stat.maxY }
+                for idx in 0..<carCount {
+                    acc.carCounts[idx] += stat.carCounts[idx]
+                    acc.carScores[idx] += stat.carScores[idx]
+                }
+                let gx = key % gridCols
+                let gy = key / gridCols
+                let y0 = max(0, gy - 1)
+                let y1 = min(gridRows - 1, gy + 1)
+                let x0 = max(0, gx - 1)
+                let x1 = min(gridCols - 1, gx + 1)
+                var ny = y0
+                while ny <= y1 {
+                    let rowBase = ny * gridCols
+                    var nx = x0
+                    while nx <= x1 {
+                        let nKey = rowBase + nx
+                        if nKey != key, !visited.contains(nKey), cells[nKey] != nil {
+                            visited.insert(nKey)
+                            queue.append(nKey)
+                        }
+                        nx += 1
+                    }
+                    ny += 1
+                }
+            }
+            if acc.count > 0 {
+                clusters.append(acc)
+            }
+        }
+        return clusters
+    }
+
+    /// Merges motion blobs whose bounding boxes sit within the same gap used for
+    /// per-car clusters, so one car split across grid cells stays a single blob.
+    private static func mergeMotionClusters(
+        _ clusters: [MotionCluster],
+        maxGap: Int
+    ) -> [MotionCluster] {
+        guard clusters.count > 1 else { return clusters }
+        var parent = Array(0..<clusters.count)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r {
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            }
+            return r
+        }
+        func union(_ a: Int, _ b: Int) {
+            let ra = find(a)
+            let rb = find(b)
+            if ra != rb { parent[rb] = ra }
+        }
+        for i in 0..<clusters.count {
+            for j in (i + 1)..<clusters.count {
+                let a = clusters[i]
+                let b = clusters[j]
+                let gapX = max(a.minX - b.maxX - 1, b.minX - a.maxX - 1)
+                let gapY = max(a.minY - b.maxY - 1, b.minY - a.maxY - 1)
+                let horizontallyAdjacent = gapX >= 0 && gapX <= maxGap && gapY <= 0
+                let verticallyAdjacent = gapY >= 0 && gapY <= maxGap && gapX <= 0
+                if horizontallyAdjacent || verticallyAdjacent {
+                    if find(i) != find(j) { union(i, j) }
+                }
+            }
+        }
+        var merged: [Int: MotionCluster] = [:]
+        for i in 0..<clusters.count {
+            let root = find(i)
+            let c = clusters[i]
+            if var acc = merged[root] {
+                acc.count += c.count
+                acc.sumX += c.sumX
+                acc.sumY += c.sumY
+                acc.sumR += c.sumR
+                acc.sumG += c.sumG
+                acc.sumB += c.sumB
+                acc.minX = min(acc.minX, c.minX)
+                acc.maxX = max(acc.maxX, c.maxX)
+                acc.minY = min(acc.minY, c.minY)
+                acc.maxY = max(acc.maxY, c.maxY)
+                for idx in 0..<acc.carCounts.count {
+                    acc.carCounts[idx] += c.carCounts[idx]
+                    acc.carScores[idx] += c.carScores[idx]
+                }
+                merged[root] = acc
+            } else {
+                merged[root] = c
+            }
+        }
+        return merged.keys.sorted().compactMap { merged[$0] }
+    }
+
     // MARK: - Helpers
 
     public static func corridorBoundingBox(calibration: CalibrationConfig, halfWidth: Double? = nil) -> CGRect {
@@ -1319,82 +1525,6 @@ public enum ColorDetector {
         let minArea = min(areaA, areaB)
         guard minArea > 1e-9 else { return 0 }
         return Double(inter.width * inter.height) / Double(minArea)
-    }
-
-    private static func isBackgroundLike(
-        r: Double, g: Double, b: Double,
-        br: Double, bg: Double, bb: Double,
-        gain: Double,
-        sensitivity: Double
-    ) -> Bool {
-        let luma = 0.299 * r + 0.587 * g + 0.114 * b
-        let bgLuma = 0.299 * br + 0.587 * bg + 0.114 * bb
-        let expR = br * gain
-        let expG = bg * gain
-        let expB = bb * gain
-        let expLuma = bgLuma * gain
-        let lumaRatio = luma / max(0.02, expLuma)
-        let maxDiff = max(abs(r - expR), max(abs(g - expG), abs(b - expB)))
-        if maxDiff <= sensitivity && lumaRatio >= 0.60 && lumaRatio <= 1.50 {
-            return true
-        }
-        let l1 = max(0.02, luma)
-        let l2 = max(0.02, bgLuma)
-        let chromaDiff = max(
-            abs(r / l1 - br / l2),
-            max(abs(g / l1 - bg / l2), abs(b / l1 - bb / l2))
-        )
-        if chromaDiff <= 0.10 {
-            if lumaRatio >= 0.25 && lumaRatio <= 0.80 { return true }
-            if lumaRatio > 0.80 && lumaRatio <= 1.25 { return true }
-        }
-        return false
-    }
-
-    private static func estimateGain(
-        frame: PixelFrame,
-        background: PixelFrame,
-        calibration: CalibrationConfig
-    ) -> Double {
-        let trackingHalfWidth = calibration.corridorHalfWidth * 1.65
-        let roi = corridorBoundingBox(calibration: calibration, halfWidth: trackingHalfWidth)
-        let minX = max(0, Int(floor(roi.minX * Double(frame.width))))
-        let maxX = min(frame.width - 1, Int(ceil(roi.maxX * Double(frame.width))))
-        let minY = max(0, Int(floor(roi.minY * Double(frame.height))))
-        let maxY = min(frame.height - 1, Int(ceil(roi.maxY * Double(frame.height))))
-        guard minX <= maxX, minY <= maxY else { return 1.0 }
-        let step = max(1, min(frame.width, frame.height) / 48)
-        let bgW = background.width
-        let bgH = background.height
-        var ratios: [Double] = []
-        ratios.reserveCapacity(2048)
-        frame.withUnsafeBytes { ptr, bpr, isBGRA in
-            background.withUnsafeBytes { bgPtr, bgBpr, bgIsBGRA in
-                var y = minY
-                while y <= maxY {
-                    let row = ptr + y * bpr
-                    let by = min(bgH - 1, (y * bgH) / frame.height)
-                    let bgRow = bgPtr + by * bgBpr
-                    var x = minX
-                    while x <= maxX {
-                        let bx = min(bgW - 1, (x * bgW) / frame.width)
-                        let (r, g, b) = readRGB(row: row, off: x * 4, isBGRA: isBGRA)
-                        let (br, bg, bb) = readRGB(row: bgRow, off: bx * 4, isBGRA: bgIsBGRA)
-                        let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                        let bgLuma = 0.299 * br + 0.587 * bg + 0.114 * bb
-                        if bgLuma > 0.08 && luma > 0.03 {
-                            ratios.append(luma / bgLuma)
-                        }
-                        x += step
-                    }
-                    y += step
-                }
-            }
-        }
-        guard ratios.count >= 8 else { return 1.0 }
-        ratios.sort()
-        let median = ratios[ratios.count / 2]
-        return min(4.0, max(0.25, median))
     }
 
     /// Adaptive motion noise floor. The median per-channel difference between the

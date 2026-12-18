@@ -45,7 +45,7 @@ struct RaceEngineTests {
             cars: roster,
             config: RaceConfig(
                 mode: .officialRace,
-                recognitionTechnology: .microQR,
+                recognitionTechnology: .color,
                 raceLimitType: .laps,
                 targetLaps: 2,
                 useCountdownLights: false
@@ -105,7 +105,7 @@ struct RaceEngineTests {
         #expect(snap.standings[0].position == 1)
     }
 
-    @Test("Hot-switching recognition technology mid-session preserves laps and updates config")
+    @Test("Switching recognition technology mid-session preserves laps and updates config")
     func hotSwitchRecognitionTechnologyPreservesLaps() {
         let roster = Array(CarProfile.defaultRoster().prefix(2))
         let engine = RaceEngine(
@@ -116,14 +116,14 @@ struct RaceEngineTests {
         engine.recordCrossing(carId: roster[0].id, at: 1.0)
         engine.recordCrossing(carId: roster[0].id, at: 6.0)
 
-        engine.setRecognitionTechnology(.microQR)
+        engine.setRecognitionTechnology(.color)
         engine.recordCrossing(carId: roster[0].id, at: 10.5)
 
         let snap = engine.snapshot
-        #expect(snap.technology == .microQR)
+        #expect(snap.technology == .color)
         #expect(snap.standings.first(where: { $0.car.id == roster[0].id })?.completedLaps == 2)
         #expect(snap.recentLaps.count == 2)
-        #expect(snap.recentLaps[0].technology == .microQR)
+        #expect(snap.recentLaps[0].technology == .color)
     }
 
     @Test("Official race countdown transitions through 5 lights to running")

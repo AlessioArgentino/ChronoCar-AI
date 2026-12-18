@@ -28,7 +28,7 @@ struct OnboardingWizard: View {
     }
 
     @State private var step: Step = .welcome
-    /// Index of the car armed for color sampling (color technology only).
+    /// Index of the car armed for color sampling.
     @State private var armedCarIndex: Int? = nil
     @State private var stickerFormat: QRCodeFormat = .microQR
     @State private var stickerSizeMM: Double = 16.0
@@ -150,46 +150,9 @@ struct OnboardingWizard: View {
                     .font(.title.bold())
                 Text("ChronoCar rileva il passaggio delle auto sul traguardo e conta i giri, usando la fotocamera o un simulatore di pista. In pochi passi configuriamo sorgente video, linea del traguardo, auto e adesivi.")
                     .foregroundStyle(.secondary)
-
-                Text("Come vuoi rilevare le auto?").font(.headline)
-                HStack(alignment: .top, spacing: 12) {
-                    ForEach(RecognitionTechnology.allCases) { tech in
-                        technologyCard(tech)
-                    }
-                }
             }
             .padding(.vertical, 8)
         }
-    }
-
-    private func technologyCard(_ tech: RecognitionTechnology) -> some View {
-        let selected = viewModel.config.recognitionTechnology == tech
-        return Button {
-            viewModel.setTechnology(tech)
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: tech == .color ? "paintbrush" : "qrcode")
-                    Text(tech.displayName).font(.headline)
-                }
-                Text(tech.subtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(
-                selected ? Color.accentColor.opacity(0.15) : Color.gray.opacity(0.08),
-                in: RoundedRectangle(cornerRadius: 10)
-            )
-            .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor, lineWidth: 2)
-                }
-            }
-        }
-        .buttonStyle(.plain)
     }
 
     private var feedStep: some View {
@@ -240,10 +203,12 @@ struct OnboardingWizard: View {
 
     @ViewBuilder
     private var carsStep: some View {
-        if viewModel.config.recognitionTechnology == .color {
-            colorCarsStep
-        } else {
-            stickerStep
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                colorCarsStep
+                Divider()
+                stickerStep
+            }
         }
     }
 
@@ -327,7 +292,7 @@ struct OnboardingWizard: View {
 
     private var stickerStep: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Ogni auto ha un adesivo Micro QR sul tetto: stampalo e applicalo sulla carrozzeria per il rilevamento a massima precisione.")
+            Text("Ogni auto ha un adesivo Micro QR sul tetto: stampalo e applicalo per identificare ogni auto in modo univoco.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -394,7 +359,6 @@ struct OnboardingWizard: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     summaryRow("Sorgente video", viewModel.feedSource.displayName)
-                    summaryRow("Rilevamento", viewModel.config.recognitionTechnology.displayName)
                     summaryRow("Auto attive", "\(viewModel.roster.filter(\.isEnabled).count) su \(viewModel.roster.count)")
                     summaryRow("Linea del traguardo", "salvata")
                 }

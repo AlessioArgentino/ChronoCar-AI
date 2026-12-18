@@ -40,35 +40,7 @@ struct CalibrationStudio: View {
                         CameraPickerMenu(viewModel: viewModel)
                     }
 
-                    Button {
-                        viewModel.captureBackground()
-                    } label: {
-                        Label(
-                            viewModel.isCapturingBackground
-                                ? "Cattura in corso…"
-                                : (viewModel.hasBackgroundReference ? "Sfondo OK" : "Cattura sfondo"),
-                            systemImage: viewModel.hasBackgroundReference ? "checkmark.circle.fill" : "camera.viewfinder"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(viewModel.hasBackgroundReference ? .green : .blue)
-                    .controlSize(.small)
-                    .disabled(viewModel.isCapturingBackground)
-
-                    if viewModel.hasBackgroundReference {
-                        Button("Pulisci") { viewModel.clearBackground() }
-                            .controlSize(.small)
-                    }
-
                     Spacer()
-
-                    Toggle(isOn: $viewModel.showBackgroundDifference) {
-                        Label("Differenza sfondo", systemImage: "square.on.square.dashed")
-                    }
-                    .toggleStyle(.button)
-                    .controlSize(.small)
-                    .tint(.indigo)
-                    .help("Evidenzia in blu i pixel esclusi perché uguali allo sfondo")
 
                     Toggle(isOn: $viewModel.showDebugMask) {
                         Label("Maschera", systemImage: "eye.fill")
@@ -84,34 +56,8 @@ struct CalibrationStudio: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Background status + live detection strip
+                // Live detection strip
                 HStack(spacing: 10) {
-                    if let thumb = viewModel.backgroundThumbnail {
-                        Image(nsImage: thumb)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 76, height: 46)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.white.opacity(0.2), lineWidth: 1))
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(viewModel.hasBackgroundReference ? "Sfondo pista catturato" : "Sfondo pista assente")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(viewModel.hasBackgroundReference ? .green : .secondary)
-                        if let pct = viewModel.backgroundSuppressedPercent, viewModel.hasBackgroundReference {
-                            Text(String(format: "Sfondo escluso: %.0f%% del corridoio", pct))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Cattura la pista vuota per escludere il tracciato.")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .frame(width: 170, alignment: .leading)
-
-                    Divider().frame(height: 28)
-
                     Text("Live:")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -543,44 +489,6 @@ struct CalibrationStudio: View {
                 }
             }
 
-            CalibrationCard(title: "Sfondo pista", icon: "photo.on.rectangle.angled") {
-                HStack(spacing: 10) {
-                    if let thumb = viewModel.backgroundThumbnail {
-                        Image(nsImage: thumb)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 96, height: 58)
-                            .clipShape(RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(.white.opacity(0.2), lineWidth: 1))
-                    } else {
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(Color.white.opacity(0.05))
-                            .frame(width: 96, height: 58)
-                            .overlay(
-                                Image(systemName: "camera.viewfinder")
-                                    .foregroundStyle(.secondary)
-                            )
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(viewModel.hasBackgroundReference ? "Riferimento salvato" : "Nessun riferimento")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(viewModel.hasBackgroundReference ? .green : .secondary)
-                        if let pct = viewModel.backgroundSuppressedPercent, viewModel.hasBackgroundReference {
-                            Text(String(format: "Escluso dalla sottrazione: %.0f%%", pct))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Toggle("Mostra differenza sfondo", isOn: $viewModel.showBackgroundDifference)
-                            .font(.caption)
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-                    }
-                }
-                Text("Cattura la pista vuota (una breve raffica di fotogrammi): il tracciato viene escluso anche se cambia l'esposizione.")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-
             CalibrationCard(title: "Riconoscimento visivo", icon: "sparkles.rectangle.stack") {
                 Toggle("Riconoscimento visivo (FeaturePrint)", isOn: $viewModel.calibration.useVisualMLMatching)
                     .font(.caption)
@@ -615,16 +523,11 @@ struct CalibrationStudio: View {
                         Text(crossingDirectionLabel(direction)).tag(direction)
                     }
                 }
-                Toggle("Richiedi corridoio per Micro-QR", isOn: $viewModel.calibration.qrRequireFinishCorridor)
-                    .font(.caption)
             }
 
             CalibrationCard(title: "Avanzate", icon: "slider.horizontal.3") {
                 DisclosureGroup("Parametri manuali", isExpanded: $showAdvanced) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Sottrazione sfondo pista", isOn: $viewModel.calibration.useBackgroundSubtraction)
-                            .font(.caption)
-                        LabeledSlider(title: "Sensibilità sfondo", value: $viewModel.calibration.backgroundSensitivity, range: 0.05...0.45)
                         LabeledSlider(title: "Peso ML vs colore", value: $viewModel.calibration.mlSimilarityWeight, range: 0.0...1.0)
                         Divider().opacity(0.25)
                         LabeledSlider(title: "Tolleranza tonalità (°)", value: $viewModel.calibration.hueTolerance, range: 5.0...45.0)

@@ -25,7 +25,7 @@ enum FeedSource: String, CaseIterable, Identifiable {
 }
 
 /// Coordinates frame processing (camera or simulator), the race engine, persistence and audio cues.
-/// All frame pipeline work (processor, background reference, tracker, captures) is serialized
+/// All frame pipeline work (processor, tracker, captures) is serialized
 /// on `processQueue`; UI state is published back on the main thread.
 final class RaceViewModel: ObservableObject {
     @Published var roster: [CarProfile]
@@ -42,11 +42,6 @@ final class RaceViewModel: ObservableObject {
     @Published var latestDetections: [CarDetection] = []
     @Published var latestDetectionCrops: [UUID: NSImage] = [:]
     @Published var processingLatencyMs: Double = 0
-    @Published var hasBackgroundReference = false
-    @Published var isCapturingBackground = false
-    @Published var backgroundThumbnail: NSImage?
-    @Published var backgroundSuppressedPercent: Double?
-    @Published var showBackgroundDifference = false
     @Published var countdownLights = 0
     @Published var statusMessage = "Pronto."
     @Published var showDebugMask = false
@@ -80,14 +75,6 @@ final class RaceViewModel: ObservableObject {
     private var lastPreviewDispatchTime: CFTimeInterval = 0
     private static let preferredCameraKey = "chronocar.preferredCameraID"
 
-    // Background capture state (touched only on processQueue).
-    private var backgroundCaptureActive = false
-    private var backgroundCaptureFrames: [PixelFrame] = []
-    private var backgroundCaptureLastTimestamp = -999.0
-    private var backgroundCaptureSourceID: String?
-    private let backgroundCaptureInterval = 0.06
-    private let backgroundCaptureFrameCount = 5
-
     init() {
         let loadedRoster = store.loadRoster()
         let loadedCalibration = store.loadCalibration()
@@ -98,7 +85,6 @@ final class RaceViewModel: ObservableObject {
         let cameraReady = !descriptors.isEmpty
         let source: FeedSource = cameraReady ? .camera : .simulator
         let selectedID = savedCamID.flatMap { id in descriptors.contains(where: { $0.id == id }) ? id : nil } ?? (descriptors.first?.id ?? "")
-        let expectedSourceID = source == .simulator ? "simulator" : selectedID
 
         roster = loadedRoster
         calibration = loadedCalibration
@@ -109,15 +95,6 @@ final class RaceViewModel: ObservableObject {
         selectedCameraID = selectedID
         cameraAvailable = cameraReady
         feedSource = source
-
-        // Restore persisted track background when it belongs to the active source.
-        if let storedBg = store.loadBackground(),
-           storedBg.cameraID == nil || storedBg.cameraID == expectedSourceID,
-           let bgFrame = storedBg.pixelFrame {
-            processor.setBackgroundFrame(bgFrame)
-            hasBackgroundReference = true
-            backgroundThumbnail = Self.makeImage(from: bgFrame)
-        }
 
         rebuildSimulator()
         sound.enabled = loadedConfig.audioCuesEnabled
@@ -162,7 +139,6 @@ final class RaceViewModel: ObservableObject {
 
     func setFeedSource(_ source: FeedSource) {
         feedSource = source
-        clearBackground()
         switch source {
         case .simulator:
             camera.stop()
@@ -176,7 +152,6 @@ final class RaceViewModel: ObservableObject {
     func selectCamera(id: String) {
         selectedCameraID = id
         UserDefaults.standard.set(id, forKey: Self.preferredCameraKey)
-        clearBackground()
         if feedSource != .camera {
             feedSource = .camera
             stopSimulatorFeed()
@@ -276,31 +251,11 @@ final class RaceViewModel: ObservableObject {
 
     private func processFrame(_ frame: PixelFrame, timestamp: Double) {
         autoreleasepool {
-            // Collect a 5-frame burst spaced over time for the background reference median.
-            // Frames are downscaled to the persisted background resolution first so the
-            // one-off median stays fast and memory friendly.
-            if backgroundCaptureActive {
-                if backgroundCaptureFrames.isEmpty || (timestamp - backgroundCaptureLastTimestamp) >= backgroundCaptureInterval {
-                    let captured = frame.downscaled(maxDimension: 320) ?? frame
-                    backgroundCaptureFrames.append(captured)
-                    backgroundCaptureLastTimestamp = timestamp
-                    if backgroundCaptureFrames.count >= backgroundCaptureFrameCount {
-                        finishBackgroundCapture()
-                    } else {
-                        let count = backgroundCaptureFrames.count
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self, self.isCapturingBackground else { return }
-                            self.statusMessage = "Cattura sfondo in corso… \(count)/\(self.backgroundCaptureFrameCount)"
-                        }
-                    }
-                }
-            }
-
             let currentRoster = roster
             let currentCal = calibration
             let currentTech = config.recognitionTechnology
             let highlight = showCalibrationPreview ? calibrationHighlightCarNumber : nil
-            let wantMask = showDebugMask || showBackgroundDifference || highlight != nil
+            let wantMask = showDebugMask || highlight != nil
 
             let output = processor.process(
                 frame: frame,
@@ -323,7 +278,6 @@ final class RaceViewModel: ObservableObject {
             let snapshot = engine.snapshot
             let detections = output.analysis.detections
             let latencyMs = output.analysis.processingDurationMs
-            let suppressedPercent = output.analysis.backgroundSuppressedRatio.map { $0 * 100.0 }
 
             var fullCGImage: CGImage? = nil
             if let frameImage = frame.cgImage {
@@ -373,9 +327,6 @@ final class RaceViewModel: ObservableObject {
                 if abs(self.processingLatencyMs - latencyMs) > 0.05 {
                     self.processingLatencyMs = latencyMs
                 }
-                if self.backgroundSuppressedPercent != suppressedPercent {
-                    self.backgroundSuppressedPercent = suppressedPercent
-                }
                 if let previewCGImage {
                     self.lastCGImage = previewCGImage
                     self.lastFrameImage = NSImage(
@@ -416,40 +367,6 @@ final class RaceViewModel: ObservableObject {
         ctx.interpolationQuality = .medium
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: tw, height: th))
         return ctx.makeImage() ?? cgImage
-    }
-
-    private func finishBackgroundCapture() {
-        let frames = backgroundCaptureFrames
-        backgroundCaptureFrames.removeAll()
-        backgroundCaptureActive = false
-        let sourceID = backgroundCaptureSourceID
-        guard let median = PixelFrame.medianFrame(from: frames) else {
-            DispatchQueue.main.async { [weak self] in
-                self?.isCapturingBackground = false
-                self?.statusMessage = "Cattura sfondo non riuscita: nessun fotogramma disponibile."
-            }
-            return
-        }
-        processor.setBackgroundFrame(median)
-        if let stored = StoredBackgroundReference(frame: median, maxDimension: 320, cameraID: sourceID) {
-            try? store.saveBackground(stored)
-        }
-        let thumbnail = Self.makeImage(from: median)
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isCapturingBackground = false
-            self.hasBackgroundReference = true
-            self.backgroundThumbnail = thumbnail
-            self.backgroundSuppressedPercent = nil
-            self.calibration.useBackgroundSubtraction = true
-            self.saveCalibration()
-            self.statusMessage = "Sfondo pista catturato! Il tracciato viene escluso dal rilevamento."
-        }
-    }
-
-    private static func makeImage(from frame: PixelFrame) -> NSImage? {
-        guard let cg = frame.makeCGImage() else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     private func playCues() {
@@ -581,51 +498,7 @@ final class RaceViewModel: ObservableObject {
         statusMessage = "Sessione azzerata — pronta a riavviare."
     }
 
-    func setTechnology(_ technology: RecognitionTechnology) {
-        config.recognitionTechnology = technology
-        engine.setRecognitionTechnology(technology)
-        saveRaceConfig()
-        statusMessage = "Rilevamento: \(technology.displayName)."
-    }
-
-    // MARK: - Background & Car Calibration
-
-    func captureBackground() {
-        guard !isCapturingBackground else { return }
-        guard hasBackgroundReference || feedSource == .camera || !cameraFailed else {
-            statusMessage = "Nessun video attivo per catturare lo sfondo."
-            return
-        }
-        isCapturingBackground = true
-        statusMessage = "Cattura sfondo in corso… \(0)/\(backgroundCaptureFrameCount)"
-        let sourceID = feedSource == .simulator ? "simulator" : selectedCameraID
-        processQueue.async { [weak self] in
-            guard let self else { return }
-            self.backgroundCaptureFrames.removeAll()
-            self.backgroundCaptureActive = true
-            self.backgroundCaptureLastTimestamp = -999.0
-            self.backgroundCaptureSourceID = sourceID
-        }
-    }
-
-    func clearBackground() {
-        processQueue.async { [weak self] in
-            guard let self else { return }
-            self.backgroundCaptureActive = false
-            self.backgroundCaptureFrames.removeAll()
-            self.processor.setBackgroundFrame(nil)
-            self.store.clearBackground()
-            DispatchQueue.main.async {
-                self.hasBackgroundReference = false
-                self.isCapturingBackground = false
-                self.backgroundThumbnail = nil
-                self.backgroundSuppressedPercent = nil
-                self.calibration.useBackgroundSubtraction = false
-                self.saveCalibration()
-                self.statusMessage = "Sfondo rimosso: il tracciato non viene più escluso."
-            }
-        }
-    }
+    // MARK: - Car Calibration
 
     func resetCalibrationDefaults() {
         calibration = CalibrationConfig()

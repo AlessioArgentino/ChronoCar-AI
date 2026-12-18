@@ -38,13 +38,13 @@ struct LiveCameraOverlay: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-                if (viewModel.showDebugMask || viewModel.showBackgroundDifference || viewModel.showCalibrationPreview),
+                if viewModel.showDebugMask || viewModel.showCalibrationPreview,
                    let mask = viewModel.debugMaskImage {
                     Image(nsImage: mask)
                         .resizable()
                         .frame(width: videoRect.width, height: videoRect.height)
                         .position(x: videoRect.midX, y: videoRect.midY)
-                        .opacity(viewModel.showBackgroundDifference ? 0.72 : 0.62)
+                        .opacity(0.62)
                         .allowsHitTesting(false)
                 }
 

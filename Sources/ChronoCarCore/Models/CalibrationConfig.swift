@@ -73,8 +73,6 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
     public var saturationTolerance: Double
     public var valueTolerance: Double
     public var minBlobPixelCount: Int
-    public var useBackgroundSubtraction: Bool
-    public var backgroundSensitivity: Double
     public var useVisualMLMatching: Bool
     public var mlSimilarityWeight: Double
     public var minMatchConfidence: Double
@@ -87,10 +85,6 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
     /// Learned "this is not a car" colour swatches (cones, flags, track decorations...).
     public var excludedColors: [HSVColor]
 
-    // Micro-QR detection tuning
-    public var qrUpscaleFactor: Double
-    public var qrRequireFinishCorridor: Bool
-
     public init(
         finishLineStart: NormalizedPoint = NormalizedPoint(x: 0.50, y: 0.16),
         finishLineEnd: NormalizedPoint = NormalizedPoint(x: 0.50, y: 0.84),
@@ -101,17 +95,13 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         saturationTolerance: Double = 0.36,
         valueTolerance: Double = 0.44,
         minBlobPixelCount: Int = 35,
-        useBackgroundSubtraction: Bool = true,
-        backgroundSensitivity: Double = 0.16,
         useVisualMLMatching: Bool = true,
         mlSimilarityWeight: Double = 0.50,
         minMatchConfidence: Double = 0.35,
         sensitivity: CalibrationSensitivity = .balanced,
         minBlobCoverage: Double = 0.45,
         staticObjectSeconds: Double = 1.0,
-        excludedColors: [HSVColor] = [],
-        qrUpscaleFactor: Double = 2.5,
-        qrRequireFinishCorridor: Bool = true
+        excludedColors: [HSVColor] = []
     ) {
         self.finishLineStart = finishLineStart
         self.finishLineEnd = finishLineEnd
@@ -122,8 +112,6 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         self.saturationTolerance = min(0.9, max(0.05, saturationTolerance))
         self.valueTolerance = min(0.9, max(0.05, valueTolerance))
         self.minBlobPixelCount = max(5, minBlobPixelCount)
-        self.useBackgroundSubtraction = useBackgroundSubtraction
-        self.backgroundSensitivity = min(0.5, max(0.05, backgroundSensitivity))
         self.useVisualMLMatching = useVisualMLMatching
         self.mlSimilarityWeight = min(1.0, max(0.0, mlSimilarityWeight))
         self.minMatchConfidence = min(0.85, max(0.10, minMatchConfidence))
@@ -131,16 +119,13 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         self.minBlobCoverage = min(0.95, max(0.10, minBlobCoverage))
         self.staticObjectSeconds = min(10.0, max(0.25, staticObjectSeconds))
         self.excludedColors = Array(excludedColors.prefix(8))
-        self.qrUpscaleFactor = min(4.0, max(1.0, qrUpscaleFactor))
-        self.qrRequireFinishCorridor = qrRequireFinishCorridor
     }
 
     private enum CodingKeys: String, CodingKey {
         case finishLineStart, finishLineEnd, corridorHalfWidth, crossingDirection, minLapIntervalSeconds
         case hueTolerance, saturationTolerance, valueTolerance, minBlobPixelCount
-        case useBackgroundSubtraction, backgroundSensitivity, useVisualMLMatching, mlSimilarityWeight, minMatchConfidence
+        case useVisualMLMatching, mlSimilarityWeight, minMatchConfidence
         case sensitivity, minBlobCoverage, staticObjectSeconds, excludedColors
-        case qrUpscaleFactor, qrRequireFinishCorridor
     }
 
     public init(from decoder: Decoder) throws {
@@ -155,8 +140,6 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         saturationTolerance = try c.decodeIfPresent(Double.self, forKey: .saturationTolerance) ?? defaults.saturationTolerance
         valueTolerance = try c.decodeIfPresent(Double.self, forKey: .valueTolerance) ?? defaults.valueTolerance
         minBlobPixelCount = try c.decodeIfPresent(Int.self, forKey: .minBlobPixelCount) ?? defaults.minBlobPixelCount
-        useBackgroundSubtraction = try c.decodeIfPresent(Bool.self, forKey: .useBackgroundSubtraction) ?? defaults.useBackgroundSubtraction
-        backgroundSensitivity = try c.decodeIfPresent(Double.self, forKey: .backgroundSensitivity) ?? defaults.backgroundSensitivity
         useVisualMLMatching = try c.decodeIfPresent(Bool.self, forKey: .useVisualMLMatching) ?? defaults.useVisualMLMatching
         mlSimilarityWeight = try c.decodeIfPresent(Double.self, forKey: .mlSimilarityWeight) ?? defaults.mlSimilarityWeight
         minMatchConfidence = try c.decodeIfPresent(Double.self, forKey: .minMatchConfidence) ?? defaults.minMatchConfidence
@@ -164,8 +147,6 @@ public struct CalibrationConfig: Codable, Equatable, Sendable {
         minBlobCoverage = try c.decodeIfPresent(Double.self, forKey: .minBlobCoverage) ?? defaults.minBlobCoverage
         staticObjectSeconds = try c.decodeIfPresent(Double.self, forKey: .staticObjectSeconds) ?? defaults.staticObjectSeconds
         excludedColors = try c.decodeIfPresent([HSVColor].self, forKey: .excludedColors) ?? defaults.excludedColors
-        qrUpscaleFactor = try c.decodeIfPresent(Double.self, forKey: .qrUpscaleFactor) ?? defaults.qrUpscaleFactor
-        qrRequireFinishCorridor = try c.decodeIfPresent(Bool.self, forKey: .qrRequireFinishCorridor) ?? defaults.qrRequireFinishCorridor
     }
 
     public func geometry(for point: NormalizedPoint, segmentMargin: Double = 0.08) -> PointLineGeometry {

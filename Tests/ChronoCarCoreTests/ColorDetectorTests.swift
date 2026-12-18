@@ -156,7 +156,7 @@ struct ColorDetectorTests {
         #expect(result.detections.first?.carNumber == 1)
     }
 
-    @Test("Region sampling + Visual ML FeaturePrint identifies patterned car even with background subtraction")
+    @Test("Region sampling + Visual ML FeaturePrint identifies patterned car")
     func regionSamplingAndVisualMLIdentifiesCar() throws {
         let green = HSVColor(hue: 120, saturation: 0.88, value: 0.85)
         let yellow = HSVColor(hue: 50, saturation: 0.94, value: 0.95)
@@ -184,7 +184,6 @@ struct ColorDetectorTests {
             return ctx.makeImage()!
         }
 
-        let emptyTrack = makeScene(withCar: false)
         let calibrationFrame = makeScene(withCar: true, offsetX: -0.02)
 
         let sampleRect = CGRect(x: 0.43, y: 0.44, width: 0.10, height: 0.12)
@@ -216,7 +215,6 @@ struct ColorDetectorTests {
             finishLineEnd: NormalizedPoint(x: 0.50, y: 0.85),
             corridorHalfWidth: 0.08,
             minBlobPixelCount: 25,
-            useBackgroundSubtraction: true,
             useVisualMLMatching: true
         )
 
@@ -224,8 +222,7 @@ struct ColorDetectorTests {
             in: PixelFrame(cgImage: raceFrame),
             timestamp: 1.0,
             cars: [car1, car2],
-            calibration: calibration,
-            backgroundFrame: PixelFrame(cgImage: emptyTrack)
+            calibration: calibration
         )
         #expect(result.detections.count == 1)
         #expect(result.detections.first?.carNumber == 1)
@@ -256,7 +253,7 @@ struct ColorDetectorTests {
         #expect(gRes.detections.first?.carNumber == 2)
     }
 
-    @Test("Colorless moving shadow does NOT trigger false positives even with background subtraction and ML enabled")
+    @Test("Colorless shadow does NOT trigger false positives with ML enabled")
     func colorlessShadowDoesNotTriggerFalsePositives() {
         let pink = HSVColor(hue: 325, saturation: 0.78, value: 0.90)
         let lightBlue = HSVColor(hue: 195, saturation: 0.75, value: 0.88)
@@ -286,12 +283,6 @@ struct ColorDetectorTests {
             appearanceSamplesData: blueSample.featurePrintData.map { [$0] } ?? [], qrPayload: "C2", isEnabled: true
         )
 
-        // Empty track (light gray indoor surface)
-        let bgCtx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        bgCtx.setFillColor(red: 0.45, green: 0.44, blue: 0.43, alpha: 1.0)
-        bgCtx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        let bgFrame = bgCtx.makeImage()!
-
         // Shadow frame: same track darkened by ~45% in the finish corridor (no car color!)
         let shCtx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         shCtx.setFillColor(red: 0.45, green: 0.44, blue: 0.43, alpha: 1.0)
@@ -301,8 +292,6 @@ struct ColorDetectorTests {
         let shadowFrame = shCtx.makeImage()!
 
         let cal = CalibrationConfig(
-            useBackgroundSubtraction: true,
-            backgroundSensitivity: 0.16,
             useVisualMLMatching: true,
             mlSimilarityWeight: 0.55,
             minMatchConfidence: 0.35
@@ -312,8 +301,7 @@ struct ColorDetectorTests {
             in: PixelFrame(cgImage: shadowFrame),
             timestamp: 1.0,
             cars: [pinkCar, blueCar],
-            calibration: cal,
-            backgroundFrame: PixelFrame(cgImage: bgFrame)
+            calibration: cal
         )
         #expect(res.detections.isEmpty)
     }

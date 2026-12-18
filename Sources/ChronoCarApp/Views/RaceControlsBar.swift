@@ -4,7 +4,7 @@
 import SwiftUI
 import ChronoCarCore
 
-/// Compact race bar: mode, active drivers (1-8), recognition tech, clock, F1 lights, and transport.
+/// Compact race bar: mode, active drivers (1-8), clock, F1 lights, and transport.
 struct RaceControlsBar: View {
     @ObservedObject var viewModel: RaceViewModel
 
@@ -19,17 +19,6 @@ struct RaceControlsBar: View {
                 .pickerStyle(.segmented)
                 .frame(width: 280)
                 .onChange(of: viewModel.config.mode) { _, _ in viewModel.saveRaceConfig() }
-
-                Picker("Rilevamento", selection: Binding(
-                    get: { viewModel.config.recognitionTechnology },
-                    set: { viewModel.setTechnology($0) }
-                )) {
-                    ForEach(RecognitionTechnology.allCases) { tech in
-                        Text(tech.displayName).tag(tech)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 195)
 
                 Spacer()
 

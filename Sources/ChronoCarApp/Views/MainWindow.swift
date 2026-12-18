@@ -13,7 +13,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         switch self {
         case .live: return "Gara"
         case .calibration: return "Calibrazione & Piloti"
-        case .cars: return "Micro-QR & Adesivi"
+        case .cars: return "Auto & Adesivi"
         }
     }
 
@@ -21,7 +21,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         switch self {
         case .live: return "flag.checkered"
         case .calibration: return "crosshair"
-        case .cars: return "qrcode"
+        case .cars: return "car"
         }
     }
 }

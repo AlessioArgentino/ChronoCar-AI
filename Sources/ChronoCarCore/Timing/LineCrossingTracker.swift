@@ -41,25 +41,7 @@ public struct LineCrossingTracker: Sendable {
         var lastCrossingDirection: Int
     }
 
-    /// Dedicated gate state for decoded roof QR stickers. A QR code is only
-    /// decoded while the car passes the finish line, so observations are sparse
-    /// and often all land on the same side of the line (or just one frame per
-    /// lap). The colour tracker's two-sided continuous-pass logic would swallow
-    /// those laps completely. The gate state counts one crossing per pass,
-    /// using detections close to the line for accurate timing and the last
-    /// in-corridor detection as a fallback when the sticker was only readable
-    /// once.
-    private struct QRGateState: Sendable {
-        var lastSeenTimestamp: Double
-        var lastCountedTimestamp: Double?
-        var armed: Bool
-        var lastCenter: NormalizedPoint
-        var lastSignedDistance: Double
-        var pendingEvent: CrossingEvent?
-    }
-
     private var states: [UUID: TrackedCarState] = [:]
-    private var qrStates: [UUID: QRGateState] = [:]
 
     /// Maximum gap between observations that can still be considered the same
     /// continuous pass across the line.
@@ -73,14 +55,11 @@ public struct LineCrossingTracker: Sendable {
     /// near the line is far below this, so jitter and single-frame crossings never
     /// qualify, while a completed lap (which spans the whole track) always does.
     private let awayJumpThreshold: Double = 0.20
-    /// Absence longer than this re-arms the QR gate for a new pass.
-    private let qrRearmGap: Double = 0.60
 
     public init() {}
 
     public mutating func reset() {
         states.removeAll()
-        qrStates.removeAll()
     }
 
     public mutating func process(
@@ -88,19 +67,10 @@ public struct LineCrossingTracker: Sendable {
         timestamp: Double,
         calibration: CalibrationConfig
     ) -> [CrossingEvent] {
-        var events = flushStaleQRGates(at: timestamp, calibration: calibration)
+        var events: [CrossingEvent] = []
         let trackingHalfWidth = calibration.corridorHalfWidth * 2.2
 
         for detection in detections {
-            if detection.technology == .microQR {
-                events.append(contentsOf: processQRDetection(
-                    detection,
-                    timestamp: timestamp,
-                    calibration: calibration
-                ))
-                continue
-            }
-
             let geom = calibration.geometry(for: detection.center, segmentMargin: 0.14)
             let inTrackingZone = geom.projectionT >= -0.14
                 && geom.projectionT <= 1.14
@@ -242,151 +212,5 @@ public struct LineCrossingTracker: Sendable {
         }
 
         return events
-    }
-
-    // MARK: - QR gate tracking
-
-    /// Flushes a QR pass whose sticker was seen inside the corridor but never
-    /// got close enough to the line to be counted immediately. Once the car
-    /// has been absent long enough, the remembered in-corridor observation is
-    /// emitted so the lap is not lost.
-    private mutating func flushStaleQRGates(
-        at timestamp: Double,
-        calibration: CalibrationConfig
-    ) -> [CrossingEvent] {
-        var events: [CrossingEvent] = []
-        for (carId, var state) in qrStates {
-            guard let pending = state.pendingEvent,
-                  timestamp - state.lastSeenTimestamp > qrRearmGap else {
-                continue
-            }
-            if qrCooldownAllows(
-                candidateTimestamp: pending.timestamp,
-                lastCountedTimestamp: state.lastCountedTimestamp,
-                calibration: calibration
-            ) {
-                events.append(pending)
-                state.lastCountedTimestamp = pending.timestamp
-            }
-            state.pendingEvent = nil
-            state.armed = false
-            qrStates[carId] = state
-        }
-        return events
-    }
-
-    private mutating func processQRDetection(
-        _ detection: CarDetection,
-        timestamp: Double,
-        calibration: CalibrationConfig
-    ) -> [CrossingEvent] {
-        var events: [CrossingEvent] = []
-        let geom = calibration.geometry(for: detection.center, segmentMargin: 0.14)
-        let withinSegment = geom.projectionT >= -0.14 && geom.projectionT <= 1.14
-        guard withinSegment else { return events }
-
-        let insideCorridor = abs(geom.signedDistance) <= calibration.corridorHalfWidth
-        var state = qrStates[detection.carId] ?? QRGateState(
-            lastSeenTimestamp: timestamp - 999.0,
-            lastCountedTimestamp: nil,
-            armed: true,
-            lastCenter: detection.center,
-            lastSignedDistance: geom.signedDistance,
-            pendingEvent: nil
-        )
-
-        let gap = timestamp - state.lastSeenTimestamp
-        if gap > qrRearmGap {
-            // Start of a new pass. A previous pass that never got a close
-            // observation is flushed first, in chronological order.
-            if let pending = state.pendingEvent,
-               qrCooldownAllows(
-                   candidateTimestamp: pending.timestamp,
-                   lastCountedTimestamp: state.lastCountedTimestamp,
-                   calibration: calibration
-               ) {
-                events.append(pending)
-                state.lastCountedTimestamp = pending.timestamp
-            }
-            state.pendingEvent = nil
-            state.armed = true
-        }
-
-        if !insideCorridor {
-            // A detection outside the gate proves the previous in-corridor
-            // observation belongs to a completed pass.
-            if let pending = state.pendingEvent,
-               qrCooldownAllows(
-                   candidateTimestamp: pending.timestamp,
-                   lastCountedTimestamp: state.lastCountedTimestamp,
-                   calibration: calibration
-               ) {
-                events.append(pending)
-                state.lastCountedTimestamp = pending.timestamp
-            }
-            state.pendingEvent = nil
-            state.armed = true
-        } else if insideQRLineGate(geom, calibration: calibration) {
-            if state.armed,
-               qrCooldownAllows(
-                   candidateTimestamp: timestamp,
-                   lastCountedTimestamp: state.lastCountedTimestamp,
-                   calibration: calibration
-               ) {
-                events.append(
-                    CrossingEvent(
-                        carId: detection.carId,
-                        carNumber: detection.carNumber,
-                        timestamp: timestamp,
-                        technology: detection.technology,
-                        confidence: detection.confidence
-                    )
-                )
-                state.lastCountedTimestamp = timestamp
-                state.armed = false
-                state.pendingEvent = nil
-            }
-        } else if state.armed {
-            // Inside the finish corridor but not close enough to the line for
-            // a precise timestamp: remember it as a fallback for this pass.
-            state.pendingEvent = CrossingEvent(
-                carId: detection.carId,
-                carNumber: detection.carNumber,
-                timestamp: timestamp,
-                technology: detection.technology,
-                confidence: detection.confidence
-            )
-        }
-
-        state.lastSeenTimestamp = timestamp
-        state.lastCenter = detection.center
-        state.lastSignedDistance = geom.signedDistance
-        qrStates[detection.carId] = state
-        return events
-    }
-
-    private func insideQRLineGate(
-        _ geom: PointLineGeometry,
-        calibration: CalibrationConfig
-    ) -> Bool {
-        let gateHalfWidth = min(0.05, max(0.025, calibration.corridorHalfWidth * 0.30))
-        return geom.projectionT >= -0.02
-            && geom.projectionT <= 1.02
-            && abs(geom.signedDistance) <= gateHalfWidth
-    }
-
-    private func qrCooldownAllows(
-        candidateTimestamp: Double,
-        lastCountedTimestamp: Double?,
-        calibration: CalibrationConfig
-    ) -> Bool {
-        guard let lastCounted = lastCountedTimestamp else { return true }
-        let elapsed = candidateTimestamp - lastCounted
-        let minimumInterval = calibration.minLapIntervalSeconds
-        // A QR gate observation arrives only near the finish line; being absent
-        // long enough means the car left and completed another lap, so fast
-        // laps still count even when the configured cooldown is longer.
-        let awayGap = max(qrRearmGap, min(1.0, minimumInterval))
-        return elapsed >= minimumInterval || elapsed >= awayGap
     }
 }

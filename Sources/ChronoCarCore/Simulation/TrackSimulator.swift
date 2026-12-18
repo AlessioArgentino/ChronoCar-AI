@@ -115,9 +115,7 @@ public final class TrackSimulator: @unchecked Sendable {
             hueTolerance: 18.0,
             saturationTolerance: 0.35,
             valueTolerance: 0.42,
-            minBlobPixelCount: 25,
-            qrUpscaleFactor: 2.5,
-            qrRequireFinishCorridor: true
+            minBlobPixelCount: 25
         )
     }
 
