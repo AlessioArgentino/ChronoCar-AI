@@ -67,10 +67,11 @@ public enum VisualCarMatcher {
 
     /// Returns similarity in [0, 1] between a candidate observation and a car's stored reference samples.
     ///
-    /// FeaturePrint distances observed on real crops: ~0.10-0.55 for the same object
-    /// under framing/lighting changes, ~0.75-1.20 for a different object. The scale is
-    /// bounded (0.68...0.90) so noisy/very diverse stored snapshots can never inflate a
-    /// random object's similarity into the acceptance range.
+    /// FeaturePrint distances vary with how diverse a car's stored calibration
+    /// snapshots are (observed ~0.4-1.2 between snapshots of the same car). The
+    /// normalisation scale follows the reference spread so genuine snapshots stay
+    /// above the visual veto gate, while a small bounded factor keeps unrelated
+    /// objects just outside a noisy reference set from being inflated into matches.
     public static func bestSimilarity(
         candidate: VNFeaturePrintObservation,
         referenceSamplesData: [Data]
@@ -93,7 +94,10 @@ public enum VisualCarMatcher {
         }
         guard compared else { return 0.0 }
 
-        let scale = Double(max(0.68, min(0.90, 0.68 + Double(references.maxSpread) * 0.25)))
+        // Keep a floor for single-shot references, and scale with the reference
+        // spread (1.4x) so every stored snapshot scores ~0.29+ against its own set
+        // (never vetoed), while objects outside the spread stay below the veto gate.
+        let scale = Double(max(0.68, references.maxSpread * 1.4))
         let similarity = 1.0 - Double(minDistance) / scale
         return max(0.0, min(1.0, similarity))
     }

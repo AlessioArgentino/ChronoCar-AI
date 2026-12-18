@@ -15,9 +15,10 @@ struct StaticObjectSuppressor: Sendable {
 
     private var states: [UUID: State] = [:]
     /// Normalized displacement above which an object is considered moving
-    /// (~40 px at 1080p, ~13 px at 360p). Kept a bit larger than typical centroid
-    /// jitter so a flickering static object cannot reset its own hold timer.
-    private let movementThreshold: Double = 0.04
+    /// (~12 px at 1080p, ~4 px at 360p). Must stay small enough that a slow car
+    /// (e.g. ~1 km/h) refreshes its anchor before the hold time elapses, while
+    /// still exceeding sub-pixel centroid jitter of a parked object.
+    private let movementThreshold: Double = 0.012
     /// Keep the motion history across short drop-outs: a static object that
     /// flickers in and out must stay suppressed instead of getting a fresh pass.
     private let maxHistoryGap: Double = 3.0

@@ -842,7 +842,11 @@ public enum ColorDetector {
                     visualScore = ml
                     guard ml >= Self.visualVetoThreshold else { continue }
                     let w = calibration.mlSimilarityWeight
-                    score = (1 - w) * colorScore + w * ml
+                    let blended = (1 - w) * colorScore + w * ml
+                    // Visual matching can boost a weak colour match or veto a
+                    // lookalike, but a merely average (yet valid) visual score must
+                    // never drag an already strong colour match below the gate.
+                    score = max(colorScore, blended)
                 }
             }
             guard score >= calibration.minMatchConfidence else { continue }
@@ -921,7 +925,8 @@ public enum ColorDetector {
                         guard ml >= max(0.55, calibration.minMatchConfidence) else { continue }
                         score = ml
                     } else {
-                        score = (1 - w) * colorScore + w * ml
+                        let blended = (1 - w) * colorScore + w * ml
+                        score = max(colorScore, blended)
                     }
                     guard score >= calibration.minMatchConfidence else { continue }
                     candidates.append(DetectionCandidate(

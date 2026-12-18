@@ -398,6 +398,93 @@ struct RegressionTests {
         #expect(nearResult.detections.count == 1)
     }
 
+    @Test("Every stored reference snapshot stays above the visual veto gate")
+    func diverseReferenceSnapshotsStayAboveVetoGate() throws {
+        let referenceScenes: [[SceneRect]] = [
+            [(rect: CGRect(x: 0.15, y: 0.15, width: 0.70, height: 0.25), color: RGBColor(red: 0.90, green: 0.10, blue: 0.10))],
+            [
+                (rect: CGRect(x: 0.20, y: 0.20, width: 0.25, height: 0.60), color: RGBColor(red: 0.10, green: 0.85, blue: 0.15)),
+                (rect: CGRect(x: 0.55, y: 0.30, width: 0.25, height: 0.40), color: RGBColor(red: 0.95, green: 0.90, blue: 0.10))
+            ],
+            [
+                (rect: CGRect(x: 0.30, y: 0.10, width: 0.40, height: 0.15), color: RGBColor(red: 0.10, green: 0.20, blue: 0.95)),
+                (rect: CGRect(x: 0.10, y: 0.55, width: 0.80, height: 0.20), color: RGBColor(red: 0.95, green: 0.95, blue: 0.95))
+            ],
+            [(rect: CGRect(x: 0.10, y: 0.10, width: 0.80, height: 0.80), color: RGBColor(red: 0.05, green: 0.40, blue: 0.35))],
+            [(rect: CGRect(x: 0.25, y: 0.25, width: 0.50, height: 0.50), color: RGBColor(red: 0.95, green: 0.50, blue: 0.05))]
+        ]
+        let fullRect = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+        var references: [Data] = []
+        for rects in referenceScenes {
+            let frame = PixelFrame(cgImage: renderScene(width: 320, height: 180, rects: rects))
+            references.append(try #require(VisualCarMatcher.extractFeaturePrintData(from: frame, normalizedRect: fullRect)))
+        }
+
+        for data in references {
+            let snapshot = try #require(VisualCarMatcher.decodeObservation(from: data))
+            let similarity = VisualCarMatcher.bestSimilarity(candidate: snapshot, referenceSamplesData: references)
+            #expect(similarity >= 0.28, "a car's own diverse calibration snapshots must never be vetoed")
+        }
+    }
+
+    @Test("A strong colour match is not rejected by a mediocre visual similarity")
+    func strongColorMatchSurvivesMediocreVisualScore() throws {
+        let redHSV = HSVColor(hue: 4, saturation: 0.92, value: 0.92)
+        let red = redHSV.rgbComponents
+        let carRect = CGRect(x: 0.44, y: 0.42, width: 0.10, height: 0.09)
+        let referenceFrame = renderScene(rects: [(rect: carRect, color: red)])
+        let referenceData = try #require(VisualCarMatcher.extractFeaturePrintData(
+            from: PixelFrame(cgImage: referenceFrame),
+            normalizedRect: carRect
+        ))
+        let car = CarProfile(
+            carNumber: 1,
+            name: "Rosso",
+            calibratedColor: redHSV,
+            appearanceSamplesData: [referenceData],
+            qrPayload: "C1",
+            isEnabled: true
+        )
+
+        var calibration = baseCalibration()
+        calibration.useBackgroundSubtraction = false
+        calibration.useVisualMLMatching = true
+        calibration.hueTolerance = 8.68
+        calibration.sensitivity = .prudent
+        calibration.mlSimilarityWeight = 0.642
+        calibration.minMatchConfidence = 0.6825
+
+        let frame = renderScene(rects: [(rect: carRect, color: red)])
+        let result = ColorDetector.detect(in: frame, cars: [car], calibration: calibration)
+        let detection = try #require(result.detections.first)
+        let colorConfidence = try #require(detection.colorConfidence)
+        let visualConfidence = try #require(detection.visualConfidence)
+        #expect(colorConfidence >= calibration.minMatchConfidence)
+        #expect(visualConfidence < calibration.minMatchConfidence, "the visual score is deliberately mediocre")
+    }
+
+    @Test("Slowly moving car refreshes its anchor and is never treated as static")
+    func slowMovingCarIsNotSuppressed() {
+        let car = CarProfile.defaultRoster()[0]
+        var suppressor = StaticObjectSuppressor()
+        var kept = 0
+        let total = 72
+        // 0.04 normalized units/second, matching a very slow car crossing the line.
+        for step in 0..<total {
+            let t = Double(step) / 60.0
+            let detection = CarDetection(
+                carId: car.id,
+                carNumber: car.carNumber,
+                center: NormalizedPoint(x: 0.50 + 0.04 * t, y: 0.50),
+                boundingBox: CGRect(x: 0.46, y: 0.46, width: 0.08, height: 0.08),
+                confidence: 0.95,
+                technology: .color
+            )
+            kept += suppressor.filter(detections: [detection], timestamp: t, holdSeconds: 0.5).count
+        }
+        #expect(kept == total, "a slow car must remain visible instead of being suppressed as a parked object")
+    }
+
     @Test("Static suppressor keeps suppressing an object across detection drop-outs")
     func staticSuppressorHandlesFlicker() {
         let car = CarProfile.defaultRoster()[0]

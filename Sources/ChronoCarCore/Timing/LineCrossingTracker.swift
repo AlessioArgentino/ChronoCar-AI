@@ -35,6 +35,10 @@ public struct LineCrossingTracker: Sendable {
         /// and is seen again. That proves it travelled a full lap and came back, so the
         /// lap-interval cooldown must NOT block the next crossing (fast cars).
         var awaySinceLastCross: Bool
+        /// Direction of the last counted crossing: +1 forward (- to +), -1 reverse.
+        /// A re-entry after a completed lap always lands on the side the car
+        /// approached from, i.e. opposite to this direction.
+        var lastCrossingDirection: Int
     }
 
     private var states: [UUID: TrackedCarState] = [:]
@@ -82,7 +86,8 @@ public struct LineCrossingTracker: Sendable {
                 lastCenter: detection.center,
                 originCenter: detection.center,
                 originSignedDistance: geom.signedDistance,
-                awaySinceLastCross: false
+                awaySinceLastCross: false,
+                lastCrossingDirection: 0
             )
 
             let gap = timestamp - state.lastSeenTimestamp
@@ -102,10 +107,18 @@ public struct LineCrossingTracker: Sendable {
             // what lets very fast cars register every lap instead of every other. Keying off
             // the side change (not just the gap) keeps this robust when the zone-exit gap
             // lands exactly on maxObservationGap.
-            let sideFlipped = (currSD < 0 && prevSD > 0) || (currSD > 0 && prevSD < 0)
+            let crossedForward = prevSD < 0 && currSD >= 0
+            let crossedReverse = prevSD > 0 && currSD <= 0
+            let sideFlipped = crossedForward || crossedReverse
+            let flipDirection = crossedForward ? 1 : (crossedReverse ? -1 : 0)
             let hasPriorCross = state.lastCrossingTimestamp != nil
             let wentAway = !isContinuous || stepDisplacement >= awayJumpThreshold
-            let reenteredAfterLap = hasPriorCross && sideFlipped && wentAway
+            // Coming back on the approach side is the opposite side flip from the
+            // previous crossing (a full lap return). A same-direction flip across
+            // a gap is a crossing that happened while the car was briefly unseen.
+            let isLapReturnSide = state.lastCrossingDirection != 0
+                && flipDirection != state.lastCrossingDirection
+            let reenteredAfterLap = hasPriorCross && sideFlipped && wentAway && isLapReturnSide
 
             let cooldownOK: Bool
             if reenteredAfterLap {
@@ -123,21 +136,23 @@ public struct LineCrossingTracker: Sendable {
             }
 
             var triggered = false
-            if cooldownOK && isContinuous && state.observationCount >= 1 && !reenteredAfterLap {
-                let prev = prevSD
-                let curr = currSD
+            var crossingDirection = 0
+            // Continuous passes count normally. A side flip across a gap also
+            // counts when it follows the same travel direction as the previous
+            // crossing (the lap completed while detection flickered/occluded),
+            // but never when it is the opposite-side return of a fast lap.
+            let canEvaluateCrossing = isContinuous || (sideFlipped && wentAway)
+            if cooldownOK && canEvaluateCrossing && state.observationCount >= 1 && !reenteredAfterLap {
                 let movementSinceOrigin = hypot(
                     detection.center.x - state.originCenter.x,
                     detection.center.y - state.originCenter.y
                 )
                 let signedTravelSinceOrigin = abs(currSD - state.originSignedDistance)
-                let crossedForward = prev < 0 && curr >= 0
-                let crossedReverse = prev > 0 && curr <= 0
                 let directional: Bool
                 switch calibration.crossingDirection {
                 case .forward: directional = crossedForward
                 case .reverse: directional = crossedReverse
-                case .either: directional = crossedForward || crossedReverse
+                case .either: directional = sideFlipped
                 }
                 // The car must have really moved during this continuous pass: a single
                 // isolated detection or sub-pixel jitter near the line never counts.
@@ -149,6 +164,7 @@ public struct LineCrossingTracker: Sendable {
                             || signedTravelSinceOrigin >= minCrossingDisplacement * 2))
                 if directional && moved {
                     triggered = true
+                    crossingDirection = crossedForward ? 1 : -1
                 }
             }
 
@@ -180,6 +196,7 @@ public struct LineCrossingTracker: Sendable {
                 state.originCenter = detection.center
                 state.originSignedDistance = geom.signedDistance
                 state.lastCrossingTimestamp = timestamp
+                state.lastCrossingDirection = crossingDirection
                 state.awaySinceLastCross = false
                 events.append(
                     CrossingEvent(

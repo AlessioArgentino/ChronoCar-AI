@@ -222,6 +222,51 @@ struct LineCrossingTrackerTests {
         #expect(second.count == 1)
     }
 
+    @Test("Slow car crossing during a detection gap still registers one lap")
+    func slowCarCrossingAfterDetectionGapStillCounts() {
+        let car = CarProfile.defaultRoster()[0]
+        let config = CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
+            finishLineEnd: NormalizedPoint(x: 0.5, y: 0.8),
+            corridorHalfWidth: 0.08,
+            crossingDirection: .either,
+            minLapIntervalSeconds: 1.0
+        )
+        var tracker = LineCrossingTracker()
+
+        // Approaching from the right, then detection drops out for 0.9 s while the
+        // slow car finishes crossing and is re-seen on the left.
+        #expect(tracker.process(detections: [makeDetection(car: car, x: 0.54, y: 0.5)], timestamp: 1.0, calibration: config).isEmpty)
+        let crossings = tracker.process(detections: [makeDetection(car: car, x: 0.46, y: 0.5)], timestamp: 1.9, calibration: config)
+        #expect(crossings.count == 1)
+    }
+
+    @Test("Fast reverse laps within the cooldown also register every pass")
+    func consecutiveFastReverseLapsBothCount() {
+        let car = CarProfile.defaultRoster()[1]
+        let config = CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
+            finishLineEnd: NormalizedPoint(x: 0.5, y: 0.8),
+            corridorHalfWidth: 0.2,
+            crossingDirection: .either,
+            minLapIntervalSeconds: 1.03
+        )
+        var tracker = LineCrossingTracker()
+
+        // Lap 1: cross reverse (left side + -> right side -).
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.44, y: 0.5)], timestamp: 0.90, calibration: config)
+        let first = tracker.process(detections: [makeDetection(car: car, x: 0.56, y: 0.5)], timestamp: 0.95, calibration: config)
+        #expect(first.count == 1)
+
+        // Full lap returns on the opposite side (left), inside the cooldown.
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.28, y: 0.5)], timestamp: 1.80, calibration: config)
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.38, y: 0.5)], timestamp: 1.85, calibration: config)
+        _ = tracker.process(detections: [makeDetection(car: car, x: 0.44, y: 0.5)], timestamp: 1.90, calibration: config)
+
+        let second = tracker.process(detections: [makeDetection(car: car, x: 0.56, y: 0.5)], timestamp: 1.95, calibration: config)
+        #expect(second.count == 1)
+    }
+
     @Test("Fast lap faster than the cooldown still registers every pass in a simulated run")
     func fastLapFasterThanCooldownRegistersEveryPass() {
         let roster = CarProfile.defaultRoster(activeCount: 1)
