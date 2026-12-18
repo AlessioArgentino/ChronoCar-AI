@@ -59,6 +59,8 @@ final class RaceViewModel: ObservableObject {
     private var processor = FrameProcessor()
     private let store = ProfileStore()
     private let sound = SoundManager()
+    private let announcer = LapAnnouncer()
+    private var announcedLapIDs: Set<UUID> = []
     private let camera = CameraManager()
     private var simulator: TrackSimulator?
     private let simulatorLock = NSLock()
@@ -119,6 +121,7 @@ final class RaceViewModel: ObservableObject {
 
         rebuildSimulator()
         sound.enabled = loadedConfig.audioCuesEnabled
+        announcer.enabled = loadedConfig.audioCuesEnabled
         camera.onDevicesChanged = { [weak self] devices in
             guard let self else { return }
             self.availableCameras = devices
@@ -450,11 +453,31 @@ final class RaceViewModel: ObservableObject {
     }
 
     private func playCues() {
+        if sound.enabled != config.audioCuesEnabled {
+            sound.enabled = config.audioCuesEnabled
+        }
+        if announcer.enabled != config.audioCuesEnabled {
+            announcer.enabled = config.audioCuesEnabled
+        }
+
+        // Announce every newly recorded lap exactly once, oldest first so the
+        // commentary follows the order in which the cars crossed the line.
+        let newLaps = snapshot.recentLaps.filter { !announcedLapIDs.contains($0.id) }
         let lapTotal = snapshot.standings.reduce(0) { $0 + $1.completedLaps }
         if lapTotal > lastLapTotal {
             sound.lapChime()
         }
         lastLapTotal = lapTotal
+
+        if !newLaps.isEmpty {
+            for lap in newLaps.reversed() {
+                let car = roster.first { $0.id == lap.carId }
+                announcer.announce(lap: lap, car: car)
+            }
+            announcedLapIDs.formUnion(newLaps.map(\.id))
+            // Keep the bookkeeping bounded to the laps the engine still exposes.
+            announcedLapIDs.formIntersection(Set(snapshot.recentLaps.map(\.id)))
+        }
 
         switch snapshot.status {
         case .countdown(let lightsLit):
@@ -496,6 +519,8 @@ final class RaceViewModel: ObservableObject {
         processQueue.async { [weak self] in
             self?.processor.resetTracker()
         }
+        announcedLapIDs.removeAll()
+        announcer.clear()
         engine.startSession(at: currentTimestamp())
         sound.enabled = config.audioCuesEnabled
         let status = engine.snapshot.status
@@ -542,6 +567,8 @@ final class RaceViewModel: ObservableObject {
         processQueue.async { [weak self] in
             self?.processor.resetTracker()
         }
+        announcedLapIDs.removeAll()
+        announcer.clear()
         lastLapTotal = 0
         lastCountdownLights = 0
         lastStatus = .idle

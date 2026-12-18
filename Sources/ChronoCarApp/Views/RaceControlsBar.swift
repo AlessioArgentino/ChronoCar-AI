@@ -136,7 +136,7 @@ struct RaceControlsBar: View {
                         .font(.caption)
                         .onChange(of: viewModel.config.sessionDurationSeconds) { _, _ in viewModel.saveRaceConfig() }
                 }
-                Toggle("Audio", isOn: $viewModel.config.audioCuesEnabled)
+                Toggle("Audio e voce", isOn: $viewModel.config.audioCuesEnabled)
                     .font(.caption)
                     .onChange(of: viewModel.config.audioCuesEnabled) { _, _ in viewModel.saveRaceConfig() }
 
