@@ -27,10 +27,15 @@ struct StaticObjectSuppressor: Sendable {
         states.removeAll()
     }
 
+    /// `protectedCarIds` are cars explicitly calibrated by the user (colour
+    /// profile / visual samples). They must stay visible even when stopped or
+    /// crawling very slowly, otherwise a slow lap crossing is dropped as if it
+    /// were a parked object.
     mutating func filter(
         detections: [CarDetection],
         timestamp: Double,
-        holdSeconds: Double
+        holdSeconds: Double,
+        protectedCarIds: Set<UUID> = []
     ) -> [CarDetection] {
         let hold = max(0.25, holdSeconds)
         var kept: [CarDetection] = []
@@ -39,6 +44,11 @@ struct StaticObjectSuppressor: Sendable {
 
         for det in detections {
             seen.insert(det.carId)
+            if protectedCarIds.contains(det.carId) {
+                states.removeValue(forKey: det.carId)
+                kept.append(det)
+                continue
+            }
             if var state = states[det.carId],
                timestamp >= state.lastSeen,
                timestamp - state.lastSeen <= maxHistoryGap {

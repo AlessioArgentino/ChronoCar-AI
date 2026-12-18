@@ -79,10 +79,16 @@ public struct FrameProcessor: Sendable {
         }
 
         if technology == .color {
+            let calibratedCarIds = Set(
+                cars.filter { car in
+                    car.isEnabled && ((car.colorProfile?.isEmpty == false) || car.hasVisualModel)
+                }.map(\.id)
+            )
             let filtered = staticSuppressor.filter(
                 detections: analysis.detections,
                 timestamp: timestamp,
-                holdSeconds: calibration.staticObjectSeconds
+                holdSeconds: calibration.staticObjectSeconds,
+                protectedCarIds: calibratedCarIds
             )
             if filtered.count != analysis.detections.count {
                 analysis = FrameAnalysisResult(

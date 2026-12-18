@@ -37,26 +37,121 @@ private struct ColorTarget {
 /// Lab chromaticity space (uniform shadows/brightness changes barely move the
 /// distance), while achromatic paints (white/silver/grey/black) are compared by
 /// lightness with a strict chroma gate.
+///
+/// A calibration profile can contain dozens of samples from different lighting,
+/// angles and body panels. Matching against only the single median hue rejects
+/// many genuine body colours (e.g. brighter or more saturated red panels fall
+/// outside a tight Lab gate). We therefore keep a small set of representative
+/// targets selected from the stored samples so the car's own real-world colour
+/// range is covered without widening the gate around each target.
 private struct CarColorMatcher {
-    let primary: ColorTarget
-    let secondary: ColorTarget?
+    let primary: [ColorTarget]
+    let secondary: [ColorTarget]
     let threshold: Double
     let achromaticGate: Double
 
-    init(primaryColor: HSVColor, secondaryColor: HSVColor?, threshold: Double) {
-        self.primary = ColorTarget(hsv: primaryColor)
-        self.secondary = secondaryColor.map { ColorTarget(hsv: $0) }
+    init(
+        primaryColor: HSVColor,
+        secondaryColor: HSVColor?,
+        primarySamples: [HSVColor] = [],
+        secondarySamples: [HSVColor] = [],
+        threshold: Double
+    ) {
         self.threshold = threshold
-        self.achromaticGate = max(7.0, threshold * 0.34)
+        let gate = max(7.0, threshold * 0.34)
+        self.achromaticGate = gate
+        self.primary = Self.representativeTargets(
+            fallback: primaryColor,
+            samples: primarySamples,
+            threshold: threshold,
+            achromaticGate: gate
+        )
+        if let secondaryColor {
+            self.secondary = Self.representativeTargets(
+                fallback: secondaryColor,
+                samples: secondarySamples,
+                threshold: threshold,
+                achromaticGate: gate
+            )
+        } else {
+            self.secondary = []
+        }
     }
 
     func similarity(for sample: ColorSample) -> Double {
-        let p = Self.score(sample: sample, target: primary, threshold: threshold, achromaticGate: achromaticGate)
-        if let secondary {
-            let s = Self.score(sample: sample, target: secondary, threshold: threshold, achromaticGate: achromaticGate)
-            return max(p, s)
+        var best = 0.0
+        for target in primary {
+            let s = Self.score(sample: sample, target: target, threshold: threshold, achromaticGate: achromaticGate)
+            if s > best { best = s }
+            if best >= 1.0 { return 1.0 }
         }
-        return p
+        for target in secondary {
+            let s = Self.score(sample: sample, target: target, threshold: threshold, achromaticGate: achromaticGate)
+            if s > best { best = s }
+            if best >= 1.0 { return 1.0 }
+        }
+        return best
+    }
+
+    /// Selects up to six targets by greedy coverage of the stored calibration
+    /// samples (plus the robust fallback colour). Samples that are near-duplicates
+    /// collapse into one target, while genuine lighting/saturation variants keep
+    /// their own target. The threshold itself is unchanged, so noisy samples do
+    /// not widen acceptance to unrelated colours.
+    private static func representativeTargets(
+        fallback: HSVColor,
+        samples: [HSVColor],
+        threshold: Double,
+        achromaticGate: Double
+    ) -> [ColorTarget] {
+        let fallbackTarget = ColorTarget(hsv: fallback)
+        guard samples.count > 1 else { return [fallbackTarget] }
+
+        let candidates = [fallbackTarget] + samples.map { ColorTarget(hsv: $0) }
+        let pool = samples.map { ColorMath.sample(from: $0) }
+        let maxTargets = min(6, candidates.count)
+
+        var selected: [ColorTarget] = []
+        var selectedIndices = Set<Int>()
+        var bestSims = [Double](repeating: 0.0, count: pool.count)
+        var currentTotal = 0.0
+
+        for _ in 0..<maxTargets {
+            var bestIndex: Int?
+            var bestTotal = currentTotal
+            for (idx, candidate) in candidates.enumerated() where !selectedIndices.contains(idx) {
+                var total = 0.0
+                for (i, sample) in pool.enumerated() {
+                    let candidateSim = Self.score(
+                        sample: sample,
+                        target: candidate,
+                        threshold: threshold,
+                        achromaticGate: achromaticGate
+                    )
+                    total += max(bestSims[i], candidateSim)
+                }
+                if total > bestTotal + 0.05 {
+                    bestTotal = total
+                    bestIndex = idx
+                }
+            }
+            guard let idx = bestIndex else { break }
+            let chosen = candidates[idx]
+            selected.append(chosen)
+            selectedIndices.insert(idx)
+            currentTotal = bestTotal
+            for (i, sample) in pool.enumerated() {
+                let candidateSim = Self.score(
+                    sample: sample,
+                    target: chosen,
+                    threshold: threshold,
+                    achromaticGate: achromaticGate
+                )
+                if candidateSim > bestSims[i] { bestSims[i] = candidateSim }
+            }
+        }
+
+        return selected.isEmpty ? [fallbackTarget] : selected
     }
 
     private static func score(
@@ -73,10 +168,13 @@ private struct CarColorMatcher {
             return max(0, 1 - r * r)
         } else {
             guard sample.lab.chroma >= max(4.0, target.chromaMagnitude * 0.22) else { return 0 }
-            let d = ColorMath.chromaticDistance(sample.chromatic, target.chroma)
-            guard d <= threshold else { return 0 }
-            let r = d / threshold
-            return max(0, 1 - r * r)
+            // Compare squared distances to avoid a sqrt in the per-pixel hot loop.
+            let da = sample.chromatic.a - target.chroma.a
+            let db = sample.chromatic.b - target.chroma.b
+            let distSq = da * da + db * db
+            let thresholdSq = threshold * threshold
+            guard distSq <= thresholdSq else { return 0 }
+            return max(0, 1 - distSq / thresholdSq)
         }
     }
 }
@@ -393,7 +491,13 @@ public enum ColorDetector {
                 spreadBonus = 0
             }
             let threshold = min(58.0, max(12.0, 28.0 * toleranceScale + spreadBonus))
-            return CarColorMatcher(primaryColor: primaryColor, secondaryColor: secondaryColor, threshold: threshold)
+            return CarColorMatcher(
+                primaryColor: primaryColor,
+                secondaryColor: secondaryColor,
+                primarySamples: car.colorProfile?.primarySamples ?? [],
+                secondarySamples: car.colorProfile?.secondarySamples ?? [],
+                threshold: threshold
+            )
         }
         let excludedMatcher: ExcludedColorMatcher? = calibration.excludedColors.isEmpty
             ? nil
@@ -840,13 +944,25 @@ public enum ColorDetector {
                         referenceSamplesData: car.appearanceSamplesData
                     )
                     visualScore = ml
-                    guard ml >= Self.visualVetoThreshold else { continue }
-                    let w = calibration.mlSimilarityWeight
-                    let blended = (1 - w) * colorScore + w * ml
-                    // Visual matching can boost a weak colour match or veto a
-                    // lookalike, but a merely average (yet valid) visual score must
-                    // never drag an already strong colour match below the gate.
-                    score = max(colorScore, blended)
+                    let hasPattern = car.secondaryColor != nil
+                        || car.colorProfile?.secondaryColor != nil
+                    if ml >= Self.visualVetoThreshold {
+                        let w = calibration.mlSimilarityWeight
+                        let blended = (1 - w) * colorScore + w * ml
+                        // Visual matching can boost a weak colour match, but a
+                        // merely average (yet valid) visual score must never drag an
+                        // already strong colour match below the gate.
+                        score = max(colorScore, blended)
+                    } else if hasPattern {
+                        // Patterned/two-tone cars need visual confirmation when
+                        // their palette matches a lookalike object.
+                        continue
+                    }
+                    // For a single-colour car, FeaturePrint similarity often dips
+                    // below the veto gate under motion blur, angle or lighting
+                    // changes even though the body colour matches strongly. A low
+                    // visual score must not make a real detection flicker; the
+                    // colour match and static-object filter still decide.
                 }
             }
             guard score >= calibration.minMatchConfidence else { continue }

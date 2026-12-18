@@ -61,6 +61,41 @@ struct RegressionTests {
         )
     }
 
+    private func calibratedRedCar(appearanceSamplesData: [Data] = []) -> (CarProfile, [HSVColor]) {
+        let samples = [
+            HSVColor(hue: 357, saturation: 0.85, value: 0.96),
+            HSVColor(hue: 355, saturation: 0.93, value: 1.0),
+            HSVColor(hue: 357, saturation: 0.70, value: 0.98),
+            HSVColor(hue: 2, saturation: 0.62, value: 0.88),
+            HSVColor(hue: 356, saturation: 0.90, value: 1.0)
+        ]
+        let profile = CarColorProfile(primarySamples: samples, secondarySamples: [], passes: 2)
+        let car = CarProfile(
+            carNumber: 1,
+            name: "Rosso",
+            driverName: "Pilota 1",
+            calibratedColor: profile.primaryColor ?? samples[0],
+            appearanceSamplesData: appearanceSamplesData,
+            qrPayload: "C1",
+            isEnabled: true,
+            colorProfile: profile
+        )
+        return (car, samples)
+    }
+
+    private func dissimilarVisualReference() throws -> Data {
+        let green = HSVColor(hue: 120, saturation: 0.88, value: 0.85)
+        let yellow = HSVColor(hue: 50, saturation: 0.94, value: 0.95)
+        let frame = renderScene(rects: [
+            (rect: CGRect(x: 0.20, y: 0.20, width: 0.20, height: 0.50), color: green.rgbComponents),
+            (rect: CGRect(x: 0.45, y: 0.25, width: 0.15, height: 0.35), color: yellow.rgbComponents)
+        ])
+        return try #require(VisualCarMatcher.extractFeaturePrintData(
+            from: PixelFrame(cgImage: frame),
+            normalizedRect: CGRect(x: 0.20, y: 0.20, width: 0.40, height: 0.50)
+        ))
+    }
+
     @Test("Orange cone is never detected as the red car across all sensitivity presets, while warm-lit red car still matches")
     func redCarVersusOrangeConeAndWarmLight() {
         let redCar = CarProfile.defaultRoster()[0]
@@ -357,6 +392,135 @@ struct RegressionTests {
             backgroundFrame: background
         )
         #expect(result.detections.isEmpty, "a black-and-white foreground blob must never become the red car")
+    }
+
+    @Test("Multi-sample colour profile keeps every real body shade matched, not just the median")
+    func multiSampleProfileCoversBodyShades() throws {
+        let (car, samples) = calibratedRedCar()
+        var calibration = baseCalibration()
+        calibration.useBackgroundSubtraction = false
+        calibration.useVisualMLMatching = false
+        calibration.hueTolerance = 8.68
+        calibration.sensitivity = .prudent
+        calibration.minMatchConfidence = 0.602
+        calibration.minBlobCoverage = 0.45
+        calibration.minBlobPixelCount = 64
+
+        for (idx, sample) in samples.enumerated() {
+            let frame = renderScene(rects: [
+                (rect: CGRect(x: 0.40, y: 0.44, width: 0.10, height: 0.12), color: sample.rgbComponents)
+            ])
+            let result = ColorDetector.detect(in: frame, cars: [car], calibration: calibration)
+            #expect(
+                result.detections.count == 1,
+                "stored body shade #\(idx) must stay detected instead of flickering"
+            )
+        }
+    }
+
+    @Test("Single-colour car with weak visual similarity stays detected on a strong colour match")
+    func weakVisualScoreDoesNotVetoSingleColourCar() throws {
+        let refData = try dissimilarVisualReference()
+        let (car, _) = calibratedRedCar(appearanceSamplesData: [refData])
+        let red = HSVColor(hue: 357, saturation: 0.85, value: 0.96)
+        let frame = renderScene(rects: [
+            (rect: CGRect(x: 0.40, y: 0.44, width: 0.10, height: 0.12), color: red.rgbComponents)
+        ])
+
+        var calibration = baseCalibration()
+        calibration.useBackgroundSubtraction = false
+        calibration.useVisualMLMatching = true
+        calibration.hueTolerance = 8.68
+        calibration.sensitivity = .prudent
+        calibration.mlSimilarityWeight = 0.642
+        calibration.minMatchConfidence = 0.602
+        calibration.minBlobCoverage = 0.45
+        calibration.minBlobPixelCount = 64
+
+        let result = ColorDetector.detect(in: frame, cars: [car], calibration: calibration)
+        let detection = try #require(result.detections.first)
+        let visual = try #require(detection.visualConfidence)
+        #expect(visual < 0.28, "the stored visual reference is intentionally dissimilar")
+    }
+
+    @Test("Calibrated car remains visible while stationary beyond the static hold")
+    func calibratedStationaryCarIsNotSuppressed() {
+        let (car, _) = calibratedRedCar()
+        let red = HSVColor(hue: 357, saturation: 0.85, value: 0.96)
+        let frame = renderScene(rects: [
+            (rect: CGRect(x: 0.40, y: 0.44, width: 0.10, height: 0.12), color: red.rgbComponents)
+        ])
+        var calibration = baseCalibration()
+        calibration.useBackgroundSubtraction = false
+        calibration.useVisualMLMatching = false
+        calibration.minMatchConfidence = 0.50
+        calibration.staticObjectSeconds = 0.5
+        var processor = FrameProcessor()
+        var lateVisible = 0
+        var crossings = 0
+        var step = 0
+        while step <= 150 {
+            let t = Double(step) / 60.0
+            let output = processor.process(
+                frame: PixelFrame(cgImage: frame),
+                timestamp: t,
+                cars: [car],
+                calibration: calibration,
+                technology: .color
+            )
+            if t > 0.75 && !output.analysis.detections.isEmpty {
+                lateVisible += 1
+            }
+            crossings += output.crossings.count
+            step += 1
+        }
+        #expect(lateVisible > 0, "a calibrated car must not vanish as if it were a parked cone")
+        #expect(crossings == 0, "a stationary car must still never count a lap")
+    }
+
+    @Test("Very slow calibrated car crossing the line stays visible and registers the lap")
+    func slowCalibratedCrossingRegistersLap() throws {
+        let (car, _) = calibratedRedCar()
+        let red = HSVColor(hue: 357, saturation: 0.85, value: 0.96)
+        var calibration = baseCalibration()
+        calibration.finishLineStart = NormalizedPoint(x: 0.50, y: 0.20)
+        calibration.finishLineEnd = NormalizedPoint(x: 0.50, y: 0.80)
+        calibration.corridorHalfWidth = 0.10
+        calibration.useBackgroundSubtraction = false
+        calibration.useVisualMLMatching = false
+        calibration.hueTolerance = 8.68
+        calibration.sensitivity = .prudent
+        calibration.minMatchConfidence = 0.602
+        calibration.minBlobCoverage = 0.45
+        calibration.minBlobPixelCount = 64
+        calibration.staticObjectSeconds = 0.5
+        calibration.minLapIntervalSeconds = 1.0
+
+        var processor = FrameProcessor()
+        var visibleFrames = 0
+        var totalFrames = 0
+        var crossings = 0
+        // 0.01 normalized units/s: only 0.0055 movement during the 0.55s static hold.
+        var t = 0.0
+        while t <= 8.0 {
+            let x = 0.54 - 0.01 * t
+            let frame = renderScene(rects: [
+                (rect: CGRect(x: x - 0.05, y: 0.44, width: 0.10, height: 0.12), color: red.rgbComponents)
+            ])
+            let output = processor.process(
+                frame: PixelFrame(cgImage: frame),
+                timestamp: t,
+                cars: [car],
+                calibration: calibration,
+                technology: .color
+            )
+            totalFrames += 1
+            if !output.analysis.detections.isEmpty { visibleFrames += 1 }
+            crossings += output.crossings.count
+            t += 1.0 / 30.0
+        }
+        #expect(visibleFrames == totalFrames, "slow movement must not trigger periodic static suppression")
+        #expect(crossings == 1, "the slow pass across the finish line must count exactly one lap")
     }
 
     @Test("Noisy colour profile samples do not widen matching to a distant red object")
