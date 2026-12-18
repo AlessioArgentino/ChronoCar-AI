@@ -55,6 +55,11 @@ public struct LineCrossingTracker: Sendable {
     /// near the line is far below this, so jitter and single-frame crossings never
     /// qualify, while a completed lap (which spans the whole track) always does.
     private let awayJumpThreshold: Double = 0.20
+    /// Shortest absence between two observations that still counts as "the car went
+    /// away". Continuous flicker jumps below this floor (noisy detections landing at
+    /// random positions every frame) must NOT bypass the lap-interval cooldown, so
+    /// the configured minimum lap interval stays in force for them.
+    private let shortAbsenceFloor: Double = 0.3
 
     public init() {}
 
@@ -112,7 +117,12 @@ public struct LineCrossingTracker: Sendable {
             let sideFlipped = crossedForward || crossedReverse
             let flipDirection = crossedForward ? 1 : (crossedReverse ? -1 : 0)
             let hasPriorCross = state.lastCrossingTimestamp != nil
-            let wentAway = !isContinuous || stepDisplacement >= awayJumpThreshold
+            // Going away means a real observation gap, or a large positional jump
+            // after a meaningful absence. Continuous sub-floor flicker jumps (noise
+            // detections at random positions) do not count, so the configured lap
+            // interval stays in force for them.
+            let wentAway = !isContinuous
+                || (stepDisplacement >= awayJumpThreshold && gap >= shortAbsenceFloor)
             // Coming back on the approach side is the opposite side flip from the
             // previous crossing (a full lap return). A same-direction flip across
             // a gap is a crossing that happened while the car was briefly unseen.

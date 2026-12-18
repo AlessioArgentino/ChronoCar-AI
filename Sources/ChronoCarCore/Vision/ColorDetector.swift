@@ -345,6 +345,25 @@ public enum ColorDetector {
     /// Vision FeaturePrint similarity below which a colour-matching object is rejected.
     private static let visualVetoThreshold = 0.28
 
+    /// Fraction of a motion blob that must be explained by the assigned car's own
+    /// colour votes. A real car's body colour covers most of its moving silhouette;
+    /// stray noise patches (lighting flicker, warm neutrals inside a wide gate)
+    /// light up only a couple of pixels, so they never reach this coverage and are
+    /// rejected instead of becoming phantom detections.
+    private static let motionVoteCoverage = 0.25
+
+    /// Minimum similarity for the mean-colour fallback classification (used only
+    /// when no pixel of the blob matched any enabled car). Kept high so blurred
+    /// real cars still pass while warm noise blobs do not.
+    private static let motionMeanFallbackConfidence = 0.5
+
+    /// Minimum size (sampled moving pixels) of a motion blob to become a car
+    /// candidate. Micro-rectangles — noise flicker, lens dust, specular glints
+    /// that happen to sit inside a car's colour gate — stay below this floor,
+    /// while any real car silhouette spans far more pixels even at small feed
+    /// resolutions.
+    private static let motionMinBlobPixels = 10
+
     // MARK: - Sampling / Calibration
 
     public static func sampleColor(
@@ -1043,7 +1062,7 @@ public enum ColorDetector {
             )
             let mergedMotion = Self.mergeMotionClusters(rawMotion, maxGap: mergeGapPx)
             for cluster in mergedMotion {
-                guard cluster.count >= effectiveMinBlobPixels else { continue }
+                guard cluster.count >= max(effectiveMinBlobPixels, Self.motionMinBlobPixels) else { continue }
                 let box = makeBox(cluster.minX, cluster.maxX, cluster.minY, cluster.maxY)
                 let area = box.width * box.height
                 let aspectLong = max(box.width / max(box.height, 1e-6), box.height / max(box.width, 1e-6))
@@ -1055,16 +1074,21 @@ public enum ColorDetector {
                 guard fill >= 0.05 else { continue }
 
                 // Nearest-colour assignment: per-pixel votes first, blob mean
-                // colour as fallback when no pixel matched an enabled car.
+                // colour as fallback when no pixel matched an enabled car. The
+                // assigned car must explain most of the moving blob (coverage
+                // gate): stray noise pixels inside a wide colour gate would
+                // otherwise turn every flickering patch into a phantom car.
                 var bestIdx = -1
                 var bestVotes = 0
                 for idx in 0..<carCount where cluster.carCounts[idx] > bestVotes {
                     bestVotes = cluster.carCounts[idx]
                     bestIdx = idx
                 }
+                let voteCoverage = Double(bestVotes) / Double(max(1, cluster.count))
                 let score: Double
                 let colorScore: Double
                 if bestIdx >= 0 {
+                    guard voteCoverage >= Self.motionVoteCoverage else { continue }
                     colorScore = cluster.carScores[bestIdx] / Double(max(1, bestVotes))
                     score = colorScore
                 } else {
@@ -1082,6 +1106,7 @@ public enum ColorDetector {
                         }
                     }
                     guard meanIdx >= 0 else { continue }
+                    guard meanSim >= max(Self.motionMeanFallbackConfidence, calibration.minMatchConfidence) else { continue }
                     bestIdx = meanIdx
                     colorScore = meanSim
                     score = meanSim

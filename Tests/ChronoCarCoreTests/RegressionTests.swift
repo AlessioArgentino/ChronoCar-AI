@@ -731,4 +731,44 @@ struct RegressionTests {
         let median = profile.primaryColor!
         #expect(median.hueDistance(to: HSVColor(hue: 4, saturation: 0.91, value: 0.90)) < 6)
     }
+
+    @Test("Sparse colour pixels inside a moving blob never become a phantom car")
+    func sparseColourPixelsDoNotBecomePhantomCar() {
+        let (car, _) = calibratedRedCar()
+        var calibration = baseCalibration()
+        calibration.useVisualMLMatching = false
+
+        let grey = RGBColor(red: 0.50, green: 0.50, blue: 0.52)
+        let redPatch = car.calibratedColor.rgbComponents
+
+        var processor = FrameProcessor()
+        var detections = 0
+        // The grey blob drifts across the corridor while a few red pixels sit
+        // inside it. The red pixels cast sparse votes but cannot explain the
+        // moving blob, so the coverage gate must reject the whole candidate
+        // instead of reporting "auto #1" at the blob's centre.
+        var t = 0.0
+        var frameIndex = 0
+        while t <= 0.4 {
+            let bx = 0.42 + 0.004 * Double(frameIndex)
+            let frame = renderScene(rects: [
+                (rect: CGRect(x: bx, y: 0.42, width: 0.19, height: 0.19), color: grey),
+                (rect: CGRect(x: bx + 0.07, y: 0.49, width: 4.0 / 640.0, height: 4.0 / 360.0), color: redPatch)
+            ])
+            let output = processor.process(
+                frame: PixelFrame(cgImage: frame),
+                timestamp: t,
+                cars: [car],
+                calibration: calibration,
+                technology: .color
+            )
+            detections += output.analysis.detections.count
+            frameIndex += 1
+            t += 1.0 / 30.0
+        }
+        #expect(
+            detections == 0,
+            "a blob whose pixels mostly do not match any car colour must not be assigned to a car"
+        )
+    }
 }

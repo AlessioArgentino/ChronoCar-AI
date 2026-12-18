@@ -292,4 +292,56 @@ struct LineCrossingTrackerTests {
         // Over 5s a 1.0s-lap car crosses ~5 times; every pass must register.
         #expect(laps >= 4)
     }
+
+    @Test("Continuous flicker detections respect the configured lap cooldown")
+    func flickerDetectionsRespectCooldown() {
+        let car = CarProfile.defaultRoster(activeCount: 1)[0]
+        let config = CalibrationConfig(
+            finishLineStart: NormalizedPoint(x: 0.5, y: 0.2),
+            finishLineEnd: NormalizedPoint(x: 0.5, y: 0.8),
+            corridorHalfWidth: 0.2,
+            crossingDirection: .either,
+            minLapIntervalSeconds: 3.0
+        )
+        var tracker = LineCrossingTracker()
+
+        // A genuine forward crossing at t=0.95.
+        _ = tracker.process(
+            detections: [makeDetection(car: car, x: 0.44, y: 0.5)],
+            timestamp: 0.90, calibration: config
+        )
+        let first = tracker.process(
+            detections: [makeDetection(car: car, x: 0.56, y: 0.5)],
+            timestamp: 0.95, calibration: config
+        )
+        #expect(first.count == 1)
+
+        // Phantom flicker: continuous 30 fps detections jumping between random
+        // points on both sides of the line. Every jump exceeds the away threshold,
+        // but the frames stay continuous (gap ~0.033 s, below the absence floor),
+        // so the configured 3 s cooldown must remain in force instead of being
+        // bypassed by every flicker flip.
+        var crossingsDuringCooldown = 0
+        var t = 0.95 + 1.0 / 30.0
+        var x = 0.30
+        while t < 3.95 {
+            crossingsDuringCooldown += tracker.process(
+                detections: [makeDetection(car: car, x: x, y: 0.5)],
+                timestamp: t, calibration: config
+            ).count
+            x = x < 0.5 ? 0.70 : 0.30
+            t += 1.0 / 30.0
+        }
+        #expect(
+            crossingsDuringCooldown == 0,
+            "continuous flicker must not bypass the configured minimum lap interval"
+        )
+
+        // Once the configured interval has elapsed, the next flip counts again.
+        let after = tracker.process(
+            detections: [makeDetection(car: car, x: x, y: 0.5)],
+            timestamp: 4.0, calibration: config
+        )
+        #expect(after.count == 1)
+    }
 }
