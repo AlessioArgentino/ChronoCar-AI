@@ -501,7 +501,8 @@ public enum ColorDetector {
         calibration: CalibrationConfig,
         includeDebugMask: Bool = false,
         backgroundFrame: PixelFrame? = nil,
-        highlightCarNumber: Int? = nil
+        highlightCarNumber: Int? = nil,
+        motionReference: PixelFrame? = nil
     ) -> FrameAnalysisResult {
         let startClock = CFAbsoluteTimeGetCurrent()
         let enabledCars = cars.filter(\.isEnabled)
@@ -548,6 +549,28 @@ public enum ColorDetector {
                 threshold: min(46.0, max(12.0, 24.0 * toleranceScale))
             )
 
+        // User-calibrated cars (multi-sample colour profile or visual appearance
+        // model) keep a colour-only fallback path: they stay visible even when
+        // parked or crawling, so a slow/stopped calibrated car is never dropped by
+        // the motion gate. Uncalibrated lookalikes must be moving to be accepted.
+        let calibratedIndices: Set<Int> = Set(
+            enabledCars.indices.filter { idx in
+                enabledCars[idx].colorProfile != nil || enabledCars[idx].hasVisualModel
+            }
+        )
+
+        // Motion gating: difference the frame against a recent baseline frame.
+        // Only pixels that changed (moving) plus colour-matched pixels feed the
+        // detector, so static objects never register. A nil reference (cold start)
+        // disables gating for that frame.
+        let motionGating = motionReference != nil
+            && motionReference!.width == frame.width
+            && motionReference!.height == frame.height
+            && motionReference!.width > 0
+        let motionThreshold = motionGating
+            ? Self.estimateMotionThreshold(frame: frame, reference: motionReference!)
+            : 0.0
+
         let stride = max(1, frame.width / 320)
         let effectiveMinBlobPixels = max(6, calibration.minBlobPixelCount / (stride * stride))
         let cellSize = max(6, min(frame.width, frame.height) / 50)
@@ -590,6 +613,33 @@ public enum ColorDetector {
         var maskBuffer: [UInt8]? = includeDebugMask
             ? [UInt8](repeating: 0, count: maskWidth * maskHeight * 4)
             : nil
+
+        // Pre-pass: mark sampled corridor pixels that changed against the baseline
+        // frame ("moving"). Keyed by full-resolution coordinate so the main scan can
+        // gate each colour-matched pixel by whether it belongs to a moving object.
+        var motionMask = Set<Int>()
+        if motionGating, let ref = motionReference {
+            ref.withUnsafeBytes { refPtr, refBpr, refIsBGRA in
+                frame.withUnsafeBytes { ptr, bpr, isBGRA in
+                    var y = minY
+                    while y <= maxY {
+                        let row = ptr + y * bpr
+                        let refRow = refPtr + y * refBpr
+                        var x = minX
+                        while x <= maxX {
+                            let (r, g, b) = readRGB(row: row, off: x * 4, isBGRA: isBGRA)
+                            let (rr, rg, rb) = readRGB(row: refRow, off: x * 4, isBGRA: refIsBGRA)
+                            let diff = max(abs(r - rr), max(abs(g - rg), abs(b - rb)))
+                            if diff > motionThreshold {
+                                motionMask.insert(x + y * frame.width)
+                            }
+                            x += stride
+                        }
+                        y += stride
+                    }
+                }
+            }
+        }
 
         var corridorPixels = 0
         var bgSuppressedPixels = 0
@@ -672,10 +722,15 @@ public enum ColorDetector {
                             var bestSim = 0.0
                             var bestIdx = -1
                             let key = (y / cellSize) * gridCols + (x / cellSize)
+                            // Motion gate: a colour-matched pixel only feeds the
+                            // detector when it belongs to a moving object, unless the
+                            // car is user-calibrated (colour-only fallback path).
+                            let pixelMoving = !motionGating || motionMask.contains(x + y * frame.width)
                             for idx in matchers.indices {
                                 let sim = matchers[idx].similarity(for: sample)
                                 sims[idx] = sim
-                                if sim > 0 {
+                                let counted = pixelMoving || calibratedIndices.contains(idx)
+                                if sim > 0 && counted {
                                     anyMatch = true
                                     if sim > bestSim {
                                         bestSim = sim
@@ -704,7 +759,8 @@ public enum ColorDetector {
                                 if y > fgMaxY[key] { fgMaxY[key] = y }
                                 if anyMatch {
                                     let base = key * carCount
-                                    for idx in matchers.indices where sims[idx] > 0 {
+                                    for idx in matchers.indices
+                                    where sims[idx] > 0 && (pixelMoving || calibratedIndices.contains(idx)) {
                                         fgCarCounts[base + idx] += 1
                                         fgCarScores[base + idx] += sims[idx]
                                     }
@@ -1339,6 +1395,40 @@ public enum ColorDetector {
         ratios.sort()
         let median = ratios[ratios.count / 2]
         return min(4.0, max(0.25, median))
+    }
+
+    /// Adaptive motion noise floor. The median per-channel difference between the
+    /// current frame and the baseline frame absorbs global exposure drift and sensor
+    /// noise, so the motion gate sits clearly above that floor while still catching
+    /// real movement. A higher floor prevents parked objects/noise from registering.
+    private static func estimateMotionThreshold(
+        frame: PixelFrame,
+        reference: PixelFrame
+    ) -> Double {
+        let step = max(2, min(frame.width, frame.height) / 40)
+        var diffs: [Double] = []
+        diffs.reserveCapacity(4096)
+        frame.withUnsafeBytes { ptr, bpr, isBGRA in
+            reference.withUnsafeBytes { refPtr, refBpr, refIsBGRA in
+                var y = 0
+                while y < frame.height {
+                    let row = ptr + y * bpr
+                    let refRow = refPtr + y * refBpr
+                    var x = 0
+                    while x < frame.width {
+                        let (r, g, b) = readRGB(row: row, off: x * 4, isBGRA: isBGRA)
+                        let (rr, rg, rb) = readRGB(row: refRow, off: x * 4, isBGRA: refIsBGRA)
+                        diffs.append(max(abs(r - rr), max(abs(g - rg), abs(b - rb))))
+                        x += step
+                    }
+                    y += step
+                }
+            }
+        }
+        guard diffs.count >= 16 else { return 0.05 }
+        diffs.sort()
+        let median = diffs[diffs.count / 2]
+        return min(0.35, max(0.05, median * 1.6 + 0.02))
     }
 
     private static func subsample(_ samples: [HSVColor], maxCount: Int) -> [HSVColor] {

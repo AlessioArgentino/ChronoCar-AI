@@ -10,6 +10,7 @@ public struct FrameProcessor: Sendable {
     public private(set) var tracker = LineCrossingTracker()
     public var backgroundFrame: PixelFrame?
     private var staticSuppressor = StaticObjectSuppressor()
+    private var motionTracker = MotionTracker()
 
     public init(backgroundFrame: PixelFrame? = nil) {
         self.backgroundFrame = backgroundFrame
@@ -18,6 +19,7 @@ public struct FrameProcessor: Sendable {
     public mutating func resetTracker() {
         tracker.reset()
         staticSuppressor.reset()
+        motionTracker.reset()
     }
 
     public mutating func setBackgroundFrame(_ frame: PixelFrame?) {
@@ -55,6 +57,12 @@ public struct FrameProcessor: Sendable {
         let start = CFAbsoluteTimeGetCurrent()
         var analysis: FrameAnalysisResult
 
+        // Motion pipeline: every frame joins the short history; the oldest
+        // buffered frame becomes the baseline the colour detector differences
+        // against. During the cold-start window the reference is nil and the
+        // detector runs ungated so the first frames still register.
+        let motionReference = motionTracker.reference(for: frame)
+
         switch technology {
         case .color:
             analysis = ColorDetector.detect(
@@ -64,7 +72,8 @@ public struct FrameProcessor: Sendable {
                 calibration: calibration,
                 includeDebugMask: includeDebugMask,
                 backgroundFrame: backgroundFrame,
-                highlightCarNumber: highlightCarNumber
+                highlightCarNumber: highlightCarNumber,
+                motionReference: motionReference
             )
         case .microQR:
             let detections = QRDetector.detect(in: frame, cars: cars, calibration: calibration)
